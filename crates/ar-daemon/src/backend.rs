@@ -330,7 +330,7 @@ fn wsl_primer_path(user: &str) -> String {
 fn wsl_heal_script(user: &str) -> String {
     let p = wsl_primer_path(user);
     format!(
-        "P={p}\nif ! \"$P\" --version >/dev/null 2>&1; then\n  mkdir -p \"$(dirname \"$P\")\"\n  curl --proto '=https' --tlsv1.2 -sSf {} -o \"$P.tmp\"\n  chmod +x \"$P.tmp\" && mv \"$P.tmp\" \"$P\"\n  chown {user}:{user} \"$P\"\nfi\n\"$P\" --version >/dev/null\n",
+        "P={p}\nif ! \"$P\" --version >/dev/null 2>&1; then\n  mkdir -p \"$(dirname \"$P\")\"\n  curl --proto '=https' --tlsv1.2 -sSf {} -o \"$P.tmp.$$\"\n  chmod +x \"$P.tmp.$$\" && mv \"$P.tmp.$$\" \"$P\"\n  chown {user}:{user} \"$P\"\nfi\n\"$P\" --version >/dev/null\n",
         rustup_init_url(Platform::Wsl)
     )
 }
@@ -436,7 +436,9 @@ pub async fn prepare(ctx: &SlotCtx, gh: &crate::github::Gh) -> Result<()> {
                 let primer = windows_primer_path(&ctx.base());
                 let env = ctx.env();
                 let cwd = d.display().to_string();
-                let (rc, _) = run_cmd("rustup", &["--version"], &env, &cwd, 30).await;
+                // Probe the primer by absolute path, not by name: a stray `rustup` elsewhere on PATH
+                // would report healthy while the cargo-bin shims (symlinks to this primer) dangle.
+                let (rc, _) = run_cmd(&primer, &["--version"], &env, &cwd, 30).await;
                 if rc != 0 {
                     if let Some(parent) = Path::new(&primer).parent() {
                         std::fs::create_dir_all(parent)?;
@@ -448,8 +450,10 @@ pub async fn prepare(ctx: &SlotCtx, gh: &crate::github::Gh) -> Result<()> {
                         .error_for_status()
                         .context("downloading rustup primer")?;
                     let bytes = resp.bytes().await.context("reading rustup primer body")?;
-                    std::fs::write(&primer, &bytes).context("installing rustup primer")?;
-                    let (rc2, o2) = run_cmd("rustup", &["--version"], &env, &cwd, 30).await;
+                    let tmp = format!("{primer}.tmp{}", std::process::id());
+                    std::fs::write(&tmp, &bytes).context("installing rustup primer")?;
+                    std::fs::rename(&tmp, &primer).context("installing rustup primer")?;
+                    let (rc2, o2) = run_cmd(&primer, &["--version"], &env, &cwd, 30).await;
                     if rc2 != 0 {
                         bail!("rustup primer restored but still not runnable: {o2}");
                     }
@@ -1093,6 +1097,7 @@ mod tests {
         assert!(s.contains("P=/home/gh-runner/.cargo/bin/rustup"), "{s}");
         assert!(s.contains(rustup_init_url(Platform::Wsl)), "{s}");
         assert!(s.contains("chown gh-runner:gh-runner"), "{s}");
+        assert!(s.contains(".tmp.$$"), "{s}");
         assert!(s.contains("if ! \"$P\" --version"), "{s}");
     }
 }
