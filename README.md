@@ -16,12 +16,13 @@ rationale and measurements):
 - `td-win`: 2 slots x 4 host CPUs (12-19), 8 GB job limit each.
 - Total: 20 threads / 24064 MB of limits, inside the 20-thread / 24576 MB budget.
 
-Pools start in **probe** mode: runners register with only the `autorunners-probe`
-label plus their own name, so smoke jobs can target them by name while no real
-workflow job can land. Flip a pool to **live** (`autorunners pool_set
---pool td-linux --mode live`) only after smoke and recovery tests pass; live
-registration adds the `autorunners` label, the host name, the runner name and the
-pool's configured labels (`wsl` / `msvc`).
+A pool in **probe** mode registers with only the `autorunners-probe` label plus
+its own name, so smoke jobs can target it by name while no real workflow job can
+land. Flip a pool to **live** (`autorunners pool_set --pool td-linux --mode live`)
+only after smoke and recovery tests pass; live registration adds the `autorunners`
+label, the host name, the runner name and the pool's configured labels (`wsl` /
+`msvc`). Both pools on this host were flipped to live on 2026-12-07 after the
+smoke, recovery and interface suites passed (see `docs/PROGRESS.md`).
 
 ## Components
 

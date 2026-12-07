@@ -169,3 +169,18 @@ Sleep/wake:
 - scripts/deploy.ps1 now locates autorunners-gui.exe in target\release, apps\desktop\src-tauri\target\release,
   or $CARGO_TARGET_DIR\release (first found) and installs it next to the daemon and CLI.
 - Cargo.lock grew by the Tauri dependency tree (tauri 2.13).
+
+## 2026-12-07 11:23 ET - Live switch; Steps 0-6 complete
+- With the user's approval to proceed with all remaining tasks, both pools flipped probe -> live via
+  `pool_set` at 11:21 ET. td-linux re-registered as 387/388/389 and td-win as 385/386 with labels
+  [autorunners, shivati, <runner name>, wsl|msvc]; GitHub shows all 5 online/not busy with the self-hosted
+  and OS/arch default labels added. The old probe registrations (380-384) were replaced.
+- config/autorunners.toml: the daemon's save rewrote the file (serde defaults made explicit: enabled=true,
+  env={}; inline comments dropped). The commented repo version was restored with mode=live as the only
+  change; a tomllib comparison against the daemon-saved file differs only by those explicit defaults, which
+  serde supplies on load — the restored file is load-equivalent.
+- Final verified state: supervisor running since 14:47:50Z (the 09:47 ET build), 20/20 threads allocated,
+  all slots idle/health-pass/live. GUI installed at %LOCALAPPDATA%\Programs\AutoRunners\autorunners-gui.exe.
+- Deliberately left open: no git remote yet (local-only repo); the Tauri installer bundle (`cargo tauri build`
+  in apps/desktop) was not built — deploy.ps1 installs the exe; sccache telemetry reads 0 requests until the
+  first live jobs run (last reset at the 09:51 ET restart).
