@@ -291,3 +291,29 @@ Sleep/wake:
   `rustup --version`, re-download the primer if absent) so a recurrence quarantines nothing; and decide
   whether TD workflows should target [self-hosted, autorunners, ...] labels instead of generic
   [self-hosted, Linux, X64], which currently also matches the sbx sandbox fleet.
+
+## 2026-12-07 14:55 ET - 0.1.2: primer heal fixed (probe by path), verified live; v0.1.2 released
+- Recurrence confirmed: the primer deletion happens after TD jobs that use the toolchain setup actions
+  (post-run cleanup). During the 19:00:30Z TD CI run, linux-2's fuzz job (succeeded 19:00:26Z) and
+  linux-3's fmt job (succeeded 19:01:26Z) each lost /home/gh-runner/.cargo/bin/rustup immediately at job
+  end; linux-1's check job finished Failed at 19:03:29Z; td-win-2's Windows build job (finished
+  19:21:49Z) likewise deleted C:\ar\rust\cargo\bin\rustup.exe. The 0.1.1 daemon healed all three Linux
+  slots on redeploy (with transient cross-slot "Text file busy" races that the daemon's retry absorbed)
+  but td-win stayed quarantined: its heal probed `rustup` by name and passed via a stray host rustup on
+  PATH, while the cargo-bin symlinks to the missing primer dangled.
+- Fix in 15c05c5 (0.1.2): the Windows heal probes the primer by absolute path and installs via a per-pid
+  temp file + rename; the WSL heal script uses a per-process temp suffix. 0.1.1 was never tagged or
+  released; 0.1.2 supersedes it. Gates green locally (fmt, clippy -D warnings, 28 tests).
+- Live verification on the redeployed 0.1.2 daemon (pid 207204, started 19:45:59Z): the Windows primer,
+  missing at deploy time, was restored during slot registration and both win slots went live/idle/
+  health-pass (ids 410/411). Artificial WSL test: pause td-linux -> delete ~/.cargo/bin/rustup ->
+  resume -> primer restored, slots idle/pass (ids 412/413/414). GitHub LIST agrees throughout
+  (plus the unrelated busy sbx sandbox runners).
+- CI run for 15c05c5 (47902834286) initially never appeared: GitHub was under a partial outage,
+  delaying run creation by ~11 minutes; it then completed success. The tag was created only after that.
+- Release v0.1.2: https://github.com/LoopyLuci/AutoRunners/releases/tag/v0.1.2 with NSIS setup
+  (sha256 74342dbb...), MSI (cd8c5a2e...) and autorunners-v0.1.2-win-x64.zip (83fec936...), all
+  downloaded back and SHA-256 verified identical to the local builds.
+- Remaining by design: TD workflows still use generic [self-hosted, Linux, X64] labels (also matching
+  the co-resident sbx sandbox fleet); the installer install-dir wart and the ephemeral sccache/job
+  counters noted earlier are unchanged.
