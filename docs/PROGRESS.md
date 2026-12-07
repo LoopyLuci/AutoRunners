@@ -241,3 +241,20 @@ Sleep/wake:
   30 s probe cycle. Bin-crate and incremental compilations are reported not-cacheable by sccache, as expected.
 - The td-linux pause/resume cycle used for the health check re-registered the linux slots: current GitHub
   ids 391/392/393 (linux-3/2/1); windows unchanged at 385/386. All online/idle/live.
+
+## 2026-12-07 12:32 ET - Final three-way audit; per-machine MSI install needs elevation (blocked)
+- Full audit with all three systems of record agreeing (no lag): supervisor status ids 393/392/391/386/385
+  live/idle/health-pass with enforced limits; OS processes autorunnersd 41872 (v0.1.0, 12:01:36) + the five
+  listeners from their slots (three WSL Runner.Listener under td-ci/1-3, two C:\ar\td-win\1-2); GitHub LIST
+  ids 393/392/391/386/385 online/not busy with the correct labels. The old 12/3 Runner.Listener.exe
+  (pid 6236, no path) is a pre-existing leftover and not managed by this fleet. Scheduled tasks Ready, last
+  result 0. All three CI runs on e1c11a8 / e09e9cc / 2c02a5f completed success; local == origin/main at
+  2c02a5f; release v0.1.0 not a draft/prerelease.
+- Per-machine MSI install is genuinely blocked by privilege, not by the package: this session runs as
+  SHIVATI\Luci with admin=False (verified via WindowsIdentity), and Register-ScheduledTask with
+  RunLevel Highest is denied. The full installed/uninstall cycle therefore cannot be performed from here.
+  What is verified instead: msiexec /a extraction (exit 0) yields PFiles\AutoRunners\autorunners-gui.exe
+  (12,208,128 B) which launches and renders; the NSIS installer already passed the full install/launch/
+  uninstall cycle; and the package hash is recorded in the release notes. If the user wants the per-machine
+  cycle run, it needs one elevated msiexec /i + uninstall.exe /S performed interactively.
+- Not-applicable checks: no TODO/FIXME in the tree, no open issues/PRs, nothing else outstanding.
