@@ -317,3 +317,32 @@ Sleep/wake:
 - Remaining by design: TD workflows still use generic [self-hosted, Linux, X64] labels (also matching
   the co-resident sbx sandbox fleet); the installer install-dir wart and the ephemeral sccache/job
   counters noted earlier are unchanged.
+
+## 2026-12-07 15:56 ET - 0.1.3: counters persist across restarts; Lost-job diagnosis; v0.1.3 released
+- td-linux-2 "Lost" jobs diagnosed from the daemon log: its Runner.Listener was terminated externally
+  mid-job twice (exit 15 / SIGTERM at 20:05:37Z and 20:18:18Z, build-linux attempts), with additional
+  idle exits (exit 0) and quick health passes between — not OOM (SIGTERM, not SIGKILL; health passed
+  immediately after each exit) and not a code fault. The pattern correlates with sbx sandbox runner
+  churn in the same td-ci distro. The daemon already mitigates (listener restart, re-register,
+  infra re-run within the attempt cap); structural isolation (a dedicated distro for these slots) is
+  deferred as disproportionate while mitigation holds, and worth revisiting only if Lost recurs often.
+- Primer deleter: TD's workflows contain no rustup/cargo cleanup steps (grep over ci/core-ci/core/
+  core-sync/harbor is empty) and actions-rust-lang/setup-rust-toolchain has no post-step uninstall —
+  co-tenant teardown in the shared environments remains the prime suspect. The prepare() heal makes
+  the identity moot for fleet health.
+- Decisions recorded: (1) TD label policy — keep the generic [self-hosted, Linux, X64] labels; the sbx
+  fleet is useful overflow parallelism and the heal/rerun path absorbs interference. (2) Installer
+  install-dir wart — wontfix: both installers are proven non-destructive and Tauri offers no clean
+  custom-install-dir knob without custom templates (risk > benefit); the deploy.ps1 Programs path
+  remains primary.
+- Counter persistence in 93230cb (0.1.3): slot jobs_done is seeded from the deduped jobs.jsonl finished
+  counts at creation; the sccache probe loop persists last-known per-pool stats to sccache-state.json
+  (tmp+rename each probe), seeded at startup so a supervisor restart doesn't zero the display before
+  the first live probe. Live sccache counters still reset when slot servers restart — persistence
+  bridges supervisor restarts only. Verified on redeploy: status counts exactly matched the ledger
+  (td-linux 10/12/7, td-win 4/4) and sccache-state.json was written by the new probe loop.
+- Release v0.1.3: tag pushed at 93230cb only after CI green (run 47914596713; local gates on the
+  identical tree: fmt/clippy -D warnings clean, 30 tests). Release
+  https://github.com/LoopyLuci/AutoRunners/releases/tag/v0.1.3 carries NSIS setup (sha256 f229a72c...),
+  MSI (cab7d26f...) and autorunners-v0.1.3-win-x64.zip (b18c61b9...), all downloaded back and
+  SHA-256 verified identical to the local builds. 0.1.1 remains untagged/superseded.
