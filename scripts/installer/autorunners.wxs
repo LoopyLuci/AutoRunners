@@ -11,7 +11,7 @@
              Description="AutoRunners 0.1.4" Manufacturer="Recharged Ideas" />
     <MajorUpgrade AllowDowngrades="no"
                   DowngradeErrorMessage="A newer version of AutoRunners is already installed." />
-    <Media Id="1" CabinetTemplate="AutoRunners0.cab" EmbedCab="yes" />
+    <Media Id="1" Cabinet="AutoRunners0.cab" EmbedCab="yes" />
     <Property Id="ALLUSERS" Value="2" />
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="LocalAppDataFolder">
@@ -26,8 +26,12 @@
                     Source="C:\Projects\AutoRunners\target\release\autorunners.exe" KeyPath="yes" />
             </Component>
             <Component Id="GuiExe" Guid="{3C4D5E6F-7081-4923-AC4D-5E6F708192A3}">
-              <File Id="autorunners-gui.exe" Name="autorunners-gui.exe"
+              <File Id="gui_exe" Name="autorunners-gui.exe"
                     Source="C:\Projects\AutoRunners\target\release\autorunners-gui.exe" KeyPath="yes" />
+            </Component>
+            <Component Id="Cleanup" Guid="{4D5E6F70-8192-4A34-BD5E-6F708192A3B4}">
+              <RemoveFile Id="CleanInstallDir" On="uninstall" Name="*" Directory="INSTALLDIR" />
+              <RemoveFile Id="CleanProgramsDir" On="uninstall" Name="AutoRunners" Directory="ProgramsFolder" />
             </Component>
           </Directory>
         </Directory>
@@ -37,6 +41,7 @@
       <ComponentRef Id="DaemonExe" />
       <ComponentRef Id="CliExe" />
       <ComponentRef Id="GuiExe" />
+      <ComponentRef Id="Cleanup" />
     </Feature>
   </Product>
 </Wix>
