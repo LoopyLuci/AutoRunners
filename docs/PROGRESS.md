@@ -89,3 +89,25 @@ Sleep/wake:
 - Verified the self-heal: the 09:12:17 ET deploy (pid 210468) recreated the conflict on both Windows slots. At 09:14:28 ET the daemon logged
   "GitHub still held the previous session for runner 345/346; unregistered it and registering again".
   The slots re-registered as 351 (win-1) and 352 (win-2), both online. All 5 runners were online at 09:15 ET.
+
+## 09:26 ET - Step 2: smoke on all 5 runners
+- Run 47771707998 attempt 2 (rerun_infra): conclusion success. linux (2) job 146700171777 and linux (1) job 146700172273 passed
+  (09:15:59-09:17:11 ET). windows (1), windows (2), linux (3) had passed in attempt 1.
+- Fresh run 47840306870 (commit b7c09dd on autorunners/smoke, not main): all 5 jobs success, 09:18:28-09:19:22 ET
+  (146701901701 linux-1, 146701901687 linux-2, 146701901851 linux-3, 146701901131 win-1, 146701901939 win-2).
+  The daemon now records Windows completions ("job 'windows (1)' finished: Succeeded", 53.9 s / 53.5 s).
+  sccache hit rate (warm): linux 100 / 100 / 97.04 %, windows 99.22 / 99.22 %.
+
+## 09:26 ET - Step 3: autostart
+- First `autorunners autostart --install true` failed: "schtasks AutoRunners Service: ERROR: Access is denied."
+  Cause (verified with a hand-made probe task): a LogonTrigger with no UserId means "any user logs on", which needs admin.
+  The same XML with <UserId>SHIVATI\Luci</UserId> in the trigger was created without elevation (rc=0) and deleted.
+- Fix: the LogonTrigger now carries the user's id. The Wake task now runs `autorunnersd.exe --wake` (GUI subsystem, no
+  console flash): it tells a running supervisor to resume, or becomes the supervisor if none is running.
+- Build rc=0, 25/25 tests; deployed 09:22:47 ET (pid 89272). `autostart --install true`: both installed, status Ready.
+  - "AutoRunners Service": LogonTrigger(SHIVATI\Luci) + TimeTrigger every PT5M from 09:24:18; action autorunnersd.exe;
+    RestartOnFailure PT1M x999, MultipleInstances IgnoreNew, ExecutionTimeLimit PT0S, Interactive only, run as Luci.
+  - "AutoRunners Wake": EventTrigger System / Microsoft-Windows-Power-Troubleshooter EventID 1, delay PT10S;
+    action autorunnersd.exe --wake; same settings.
+- After the deploy the Windows slots registered as 358/359 but showed "A session for this runner already exists" for ~3 min,
+  then came online (09:25:54 ET: 357/355/356/358/359 all online).

@@ -5,8 +5,11 @@ use crate::daemon::D;
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
+/// DOMAIN\\user of the account AutoRunners runs as. A logon trigger without a UserId means "any user" and needs admin.
+fn user_id() -> String { std::env::var("USERDOMAIN").map(|d| format!("{d}\\{}", std::env::var("USERNAME").unwrap_or_default())).unwrap_or_default() }
+
 fn xml(desc: &str, triggers: &str, exe: &str, args: &str) -> String {
-    let user = std::env::var("USERDOMAIN").map(|d| format!("{d}\\{}", std::env::var("USERNAME").unwrap_or_default())).unwrap_or_default();
+    let user = user_id();
     format!(r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>{desc}</Description><Author>AutoRunners</Author></RegistrationInfo>
@@ -55,15 +58,15 @@ fn query(name: &str) -> Value {
 pub async fn run(d: &D, install: bool) -> Result<Value> {
     if install {
         let exe = std::env::current_exe()?; let dir = exe.parent().unwrap();
-        let cli = dir.join("autorunners.exe");
+        let _ = dir;
         let start = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
         let svc = xml("Starts the AutoRunners supervisor at logon and keeps it running (a second copy exits immediately).",
-            &format!("<LogonTrigger><Enabled>true</Enabled></LogonTrigger><TimeTrigger><Repetition><Interval>PT5M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition><StartBoundary>{start}</StartBoundary><Enabled>true</Enabled></TimeTrigger>"),
+            &format!("<LogonTrigger><Enabled>true</Enabled><UserId>{}</UserId></LogonTrigger><TimeTrigger><Repetition><Interval>PT5M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition><StartBoundary>{start}</StartBoundary><Enabled>true</Enabled></TimeTrigger>", user_id()),
             &exe.display().to_string(), "");
         let q = "&lt;QueryList&gt;&lt;Query Id=\"0\" Path=\"System\"&gt;&lt;Select Path=\"System\"&gt;*[System[Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;";
         let wake = xml("Tells AutoRunners the PC woke up (Power-Troubleshooter event 1) so runners restart, re-check and pick up queued jobs.",
             &format!("<EventTrigger><Enabled>true</Enabled><Subscription>{q}</Subscription><Delay>PT10S</Delay></EventTrigger>"),
-            &cli.display().to_string(), "power resume --reason \"Power-Troubleshooter event 1\"");
+            &exe.display().to_string(), "--wake");
         create(SERVICE_TASK, &svc, &d.data)?;
         create(WAKE_TASK, &wake, &d.data)?;
         d.ev("lifecycle", "info", None, "autostart tasks installed (logon + watchdog, wake handler)");

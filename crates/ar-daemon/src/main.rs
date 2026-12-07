@@ -22,6 +22,18 @@ pub fn new_token() -> String { use rand::Rng; let mut r = rand::rng(); (0..32).m
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let cfg_path = args.iter().position(|a| a == "--config").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from).unwrap_or_else(default_config_path);
+    // `--wake` (used by the "AutoRunners Wake" task): tell a running supervisor the PC woke up. If none is running,
+    // fall through and become the supervisor (a fresh start health-checks and restarts every slot anyway).
+    if args.iter().any(|a| a == "--wake") {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let told = rt.block_on(async {
+            match ar_core::client::Client::discover() {
+                Ok(c) if c.ping().await => c.op("simulate_resume", serde_json::json!({"reason": "Windows wake event (Power-Troubleshooter 1) via the AutoRunners Wake task"})).await.is_ok(),
+                _ => false,
+            }
+        });
+        if told { return Ok(()); }
+    }
     #[cfg(windows)]
     if !win::single_instance("Local\\AutoRunnersSupervisor") { return Ok(()); }
     let data = data_dir();
