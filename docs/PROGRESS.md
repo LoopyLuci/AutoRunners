@@ -63,3 +63,29 @@ Sleep/wake:
 2. Recovery test ([recovery-test] commit), simulated suspend/resume, gate negative test, autostart install.
 3. Test MCP (python mcp 2.3), A2A (a2a-sdk 1.4), ACP comm (acp-sdk 1.0.3), Agent Client Protocol (official crate client example).
 4. Tauri GUI.
+
+## 2026-12-07 09:07 ET - Step 0: state after the real overnight sleep (no scheduled tasks installed)
+- Sleep: Kernel-Power 42 at 02:36:35 ET; daemon logged "going to sleep (Windows PBT_APMSUSPEND): pausing every slot" at 02:36:27 ET.
+- Wake: Power-Troubleshooter 1 at 09:05:45 ET. Daemon pid 197024 (started 02:23:49 ET) survived; no reboot (last boot Dec 3).
+  Clock-jump watchdog fired first ("clock jumped 23340s"), then two PBT_APMRESUME signals were ignored (debounce), and
+  "network is back; slots resuming" was logged at 09:06:01 ET.
+- Linux slots: re-registered after wake as runners 348/350/349 (linux-1/2/3), online, health pass.
+- Windows slots: NOT restarted on wake. Listeners started at 02:26:40-41 ET are still running; registrations 345/346 are
+  still online. Cause: the strict UTF-8 reader error dropped run_once into a bare child.wait(), so it stopped watching the
+  generation/desired channels (the same bug as the missed job completion). The lossy_lines fix also fixes this.
+- API http://127.0.0.1:47800/api/v1/ping OK. WSL: td-ci Running, smn-runner Running.
+- GitHub (TransferDaemon): 348 linux-1, 350 linux-2, 349 linux-3, 345 win-1, 346 win-2, all online and not busy.
+
+## 09:15 ET - Step 1: build + deploy the pending fixes
+- cargo build --release + cargo test on Shivati: build rc=0, 25/25 ar-core tests pass (includes apt_lock_race_is_infra).
+- Deployed 09:08 ET (pid 193360). Verified: the lossy reader now captures Windows listener output (slot log shows
+  "Connected to GitHub" lines, which were blank before).
+- Verified: `rerun_infra --dry_run true` on run 47771707998 classifies linux (1) job 146469453594 and linux (2) job 146469453828
+  as infra: "apt lock held by another runner slot".
+- Found after the restart: win-1 reused registration 345 (`--replace` keeps the id). GitHub still held the session of the killed
+  listener: "A session for this runner already exists", retrying every 30 s, shown offline. It cleared on its own after about 3-4 min.
+  Fix: if this conflict lasts more than 120 s with no job, the slot kills the listener, deletes the registration and
+  registers again. Built OK; deploying at about 09:15 ET (the restart also serves as the test).
+- Verified the self-heal: the 09:12:17 ET deploy (pid 210468) recreated the conflict on both Windows slots. At 09:14:28 ET the daemon logged
+  "GitHub still held the previous session for runner 345/346; unregistered it and registering again".
+  The slots re-registered as 351 (win-1) and 352 (win-2), both online. All 5 runners were online at 09:15 ET.

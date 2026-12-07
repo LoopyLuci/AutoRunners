@@ -240,6 +240,8 @@ impl Daemon {
         let mut killed_why: Option<String> = None;
         let mut saw_job_end = false;
         let mut err_done = false;
+        let mut conflict_since: Option<std::time::Instant> = None;
+        let mut session_conflict = false;
         let status = loop {
             tokio::select! {
                 l = out.next() => match l {
@@ -262,7 +264,17 @@ impl Daemon {
                     }
                     _ => break r.child.wait().await.ok(),
                 },
-                l = err.next(), if !err_done => { if l.is_none() { err_done = true; } if let Some(line) = l { if let Some(f) = logf.as_mut() { use std::io::Write; let _ = writeln!(f, "{} [stderr] {}", Utc::now().format("%Y-%m-%dT%H:%M:%SZ"), line); } } },
+                l = err.next(), if !err_done => { if l.is_none() { err_done = true; }
+                    if let Some(line) = &l {
+                        // After an unclean exit (crash, killed service, sleep) GitHub keeps the old listener session for a
+                        // while and the new listener loops on "A session for this runner already exists". Drop the
+                        // registration and register again (new id, new session) instead of waiting it out.
+                        if line.contains("A session for this runner already exists") && current.is_none() {
+                            let first = *conflict_since.get_or_insert_with(std::time::Instant::now);
+                            if first.elapsed() > Duration::from_secs(120) { session_conflict = true; break None; }
+                        }
+                    }
+                    if let Some(line) = l { if let Some(f) = logf.as_mut() { use std::io::Write; let _ = writeln!(f, "{} [stderr] {}", Utc::now().format("%Y-%m-%dT%H:%M:%SZ"), line); } } },
                 _ = drx.changed() => {
                     let d = *drx.borrow();
                     let busy = current.is_some();
@@ -274,6 +286,14 @@ impl Daemon {
                 _ = grx.changed() => { if *grx.borrow() != gen { killed_why = Some("PC slept; restarting slot after wake".into()); break None; } },
             }
         };
+        if session_conflict {
+            backend::kill(ctx, &mut r).await;
+            #[cfg(windows)] { *s.job.lock() = None; }
+            let rid = s.status.write().runner_id.take();
+            if let Some(id) = rid { let _ = self.gh.delete_runner(&ctx.pool.repo, id).await; }
+            self.ev("lifecycle", "warn", Some(&name), format!("GitHub still held the previous session for runner {}; unregistered it and registering again", rid.map(|i| i.to_string()).unwrap_or("?".into())));
+            return true;
+        }
         let killed = killed_why.is_some();
         if let Some(why) = &killed_why {
             if let Some(mut j) = current.take() {
