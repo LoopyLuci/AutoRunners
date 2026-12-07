@@ -212,3 +212,15 @@ Sleep/wake:
 - .github/workflows/ci.yml: windows-latest job running the same three gates on push/PR to main.
 - Next: watch the first CI run green on this commit, rebuild the bundles from the formatted tree, tag
   v0.1.0 and publish the GitHub Release with the NSIS+MSI assets.
+
+## 2026-12-07 12:03 ET - CI green, v0.1.0 released, host redeployed to v0.1.0 binaries
+- First CI run on e1c11a8: success (run 47871013659, fmt+clippy+test on windows-latest).
+- Bundles rebuilt from the formatted tree; tag v0.1.0 pushed at e1c11a8 only after CI went green.
+  Release https://github.com/LoopyLuci/AutoRunners/releases/tag/v0.1.0 carries the NSIS setup
+  (sha256 2c7b35f8...), the MSI (35172aa7...) and autorunners-v0.1.0-win-x64.zip (946116bb...,
+  daemon+CLI+GUI). All three assets were downloaded back and SHA-256 verified identical to the local builds.
+- Branch protection on main: required status check `fmt+clippy+test` (strict), enforce_admins=false so the
+  repo owner can still push directly.
+- Host redeployed to the v0.1.0 binaries via deploy.ps1 -NoBuild (daemon started 17:01:36Z); all 5 slots
+  live/idle/health-pass with the same runner ids (385/386 win, 388/389/390 linux). jobs_done counters are
+  in-memory and reset on supervisor restart; the jobs.jsonl history persists.
