@@ -111,3 +111,24 @@ Sleep/wake:
     action autorunnersd.exe --wake; same settings.
 - After the deploy the Windows slots registered as 358/359 but showed "A session for this runner already exists" for ~3 min,
   then came online (09:25:54 ET: 357/355/356/358/359 all online).
+
+## 09:42 ET - Step 4: recovery tests (all passed)
+- Simulated sleep/wake through the real wake path: `simulate-suspend` at 09:26:30 ET -> all 5 slots "suspended", every AutoRunners
+  listener stopped, GitHub registrations count=0. `schtasks /Run /TN "AutoRunners Wake"` at 09:26:48 (Last Result 0) ->
+  "woke up (Windows wake event (Power-Troubleshooter 1) via the AutoRunners Wake task)", "network is back" 09:26:49; all 5 passed
+  full health and re-registered (360-364), online. A real sleep/wake was NOT triggered for this test (the 02:36-09:05 one is step 0).
+- Kill a runner: killed win-1 Runner.Listener (pid 212212) 09:28:24 and linux-1 listener (48669) 09:28:25. Daemon logged
+  "listener exited without finishing a job", quick health passed, re-registered as 366 (win-1, +8 s) and 365 (linux-1, +4 s).
+- Kill the service: Stop-Process autorunnersd (pid 89272) 09:29:48. Windows listeners died with it; the 3 WSL listeners kept
+  running (no job could reach them: probe labels). Task Scheduler (parent svchost) started pid 214860 at 09:34:18 via the
+  5-minute trigger (4 min 30 s later). It unregistered stale win registrations 363/366, replaced the WSL listeners and all 5 were
+  online at 09:34:28 (365/362/360/367/368). Recovery time is bounded by the 5-min trigger (RestartOnFailure does not fire for a killed
+  process that the task did not start).
+- Health gate negative: made /home/gh-runner/ar/td-linux/3/_work/.ar-w immutable (chattr +i) and cycled linux-3's listener.
+  09:35:14 "health check FAILED, slot quarantined (takes no jobs): workdir: ... not writable"; its registration disappeared from GitHub.
+  Smoke run 47843792371 (4707c7f): linux (1)/(2), windows (1)/(2) passed, linux (3) job 146714072394 stayed queued 09:35:52-09:38:16.
+  Restored (chattr -i, rm) + `health-check --slot ar-shivati-td-linux-3`: passed, registered as 373, took the queued job,
+  Succeeded 09:38:45; run conclusion success.
+- Infra vs real failure: [recovery-test] run 47844416957 (aa1ba67): infra-sim (146716271627) and real-fail (146716271169) failed.
+  The daemon's 60 s scan re-ran only infra-sim at 09:39:53 ("single job re-run (real failures in this run are left alone)";
+  attempt 2 of max 3) -> 146716864990 success. real-fail was not re-run.
