@@ -31,7 +31,7 @@ smoke, recovery and interface suites passed (see `docs/PROGRESS.md`).
 | `crates/ar-core` | — | Config + validation, the operations registry (32 ops), failure classification, API client, MCP tool mapping |
 | `crates/ar-daemon` | `autorunnersd.exe` | The supervisor service: slot lifecycle, health gates, job tracking, recovery scans, sleep/wake handling, HTTP interfaces |
 | `crates/ar-cli` | `autorunners.exe` | CLI for every operation (`--json` output), MCP stdio server (`autorunners mcp`), Agent Client Protocol agent (`autorunners acp`) |
-| `apps/desktop` | `autorunners-gui.exe` | Tauri 2 desktop GUI: slot fleet, telemetry, jobs, events and pool operations against the local service |
+| `apps/desktop/autorunners-gui` | `autorunners-gui.exe` | Native egui desktop GUI (no webview): fleet dashboard + diagnostics, pools, jobs, events, operations, interfaces, settings and config against the local service |
 
 Installed layout: binaries in `%LOCALAPPDATA%\Programs\AutoRunners\`, runtime state
 (token, discovered endpoint, logs) in `%LOCALAPPDATA%\AutoRunners\`. Logs are the
