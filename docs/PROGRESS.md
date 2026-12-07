@@ -184,3 +184,22 @@ Sleep/wake:
 - Deliberately left open: no git remote yet (local-only repo); the Tauri installer bundle (`cargo tauri build`
   in apps/desktop) was not built — deploy.ps1 installs the exe; sccache telemetry reads 0 requests until the
   first live jobs run (last reset at the 09:51 ET restart).
+
+## 2026-12-07 11:40 ET - Post-handover: GitHub remote, installer bundles, first live job
+- GitHub remote created: https://github.com/LoopyLuci/AutoRunners (public, matching TransferDaemon; Apache-2.0
+  LICENSE added in 0efe2f7 before the first push). Pre-push audits clean: no tracked build artifacts or
+  secret-like filenames/content, no blobs over 50 MB. Remote main verified equal to local HEAD via ls-remote.
+  Topics: github-actions, rust, self-hosted-runners, tauri, windows, wsl2.
+- Installer bundles built with `cargo tauri build` (CARGO_TARGET_DIR=repo target):
+  target\release\bundle\nsis\AutoRunners_0.1.0_x64-setup.exe (2,969,344 B, sha256 091ff135e3d97267a339846fcf254
+  fb2b9c0c120fb529b41e19a7504d5c2e850) and target\release\bundle\msi\AutoRunners_0.1.0_x64_en-US.msi
+  (4,255,744 B, sha256 0c3b31756183220fecf2cfffc546e3359e1c7a0ac05ffaef86de1908e4de07eb); copies in
+  apps\desktop\dist\ (gitignored). NSIS lifecycle verified: silent install to
+  %LOCALAPPDATA%\AutoRunners\autorunners-gui.exe, launched (window "AutoRunners", responding), silent
+  uninstall removed the exe and uninstaller and left api-token/daemon.json/logs intact (daemon ping OK after).
+  The MSI is verified by build + hash only (not installed). Wart: the per-user NSIS install dir is the
+  product-name folder %LOCALAPPDATA%\AutoRunners — the same folder as daemon runtime state. Uninstall proved
+  non-destructive, but the deploy.ps1 copy under %LOCALAPPDATA%\Programs\AutoRunners remains the primary path.
+- First live job: 16:38:27Z td-linux-2 ran 'core files match Transferd main' -> Succeeded at 16:38:38Z
+  (jobs_done=2). It compiled nothing (11 s consistency check), so sccache telemetry legitimately still reads
+  0 requests; the counters will move on the first build job. td-linux-2 has since re-registered (GitHub id 390).
