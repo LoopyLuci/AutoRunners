@@ -346,3 +346,35 @@ Sleep/wake:
   https://github.com/LoopyLuci/AutoRunners/releases/tag/v0.1.3 carries NSIS setup (sha256 f229a72c...),
   MSI (cab7d26f...) and autorunners-v0.1.3-win-x64.zip (b18c61b9...), all downloaded back and
   SHA-256 verified identical to the local builds. 0.1.1 remains untagged/superseded.
+
+## 2026-12-07 17:17 ET - 0.1.4: native egui GUI replaces the Tauri shell; v0.1.4 released
+- apps/desktop/autorunners-gui is now a fully native Rust egui application (native window, no webview);
+  the Tauri app and web frontend are removed, and deploy.ps1 installs autorunners-gui.exe from
+  target/release unchanged. Sidebar navigation: Dashboard, Pools, Jobs, Events, Operations, Interfaces,
+  Settings, Config (F2/F3/F4/F6/F7/F8/F9, F5/Ctrl+R refresh). Dashboard has a diagnostic strip (token
+  file, daemon reachability, supervisor state, slot health, config problems), KPI cards with a
+  thread-budget bar, a CPU-history sparkline, the slots table, and per-pool sccache cards. Pools page
+  controls start/pause/resume/health and confirm-gated live/probe switching; Jobs has a filter and the
+  infra-rerun form; Operations covers recovery scan, power simulation, stop-now, token rotation and
+  autostart install — destructive actions are confirm-gated in the UI and the daemon still enforces
+  confirm=true server-side. Settings persist refresh interval, auto-refresh, theme, confirmation
+  toggle, endpoint override, last page/filters and window size (gui-settings.json). Fetches run on
+  worker threads via ar-core Client (endpoint/token re-read per call); results surface as toasts.
+- Dashboard layout polish after the first screenshot showed the KPI row overflowing the window edge:
+  KPIs now use a 3-column grid and the sparkline gets its own full-width row. Verified live by
+  screenshot against the 0.1.4 daemon: dashboard fitted with seeded counters (10/12/7/4/4), and F3
+  navigation to Jobs rendering the full history including the Lost attempts.
+- Installers are now hand-authored in scripts/installer/ (autorunners.nsi, autorunners.wxs) since the
+  Tauri bundler is gone; both install all three exes to %LOCALAPPDATA%\Programs\AutoRunners (the
+  deploy.ps1 layout) with shortcuts and an uninstaller. NSIS verified by silent install to a scratch
+  dir (three exes present, GUI launches, clean uninstall). MSI: WiX v3 schema fixes (Cabinet
+  attribute, legal File Ids, HKCU KeyPath + RemoveFile/RemoveFolder cleanup), built with light -sval
+  for the remaining per-user ICE quirks, verified by msiexec /a extraction + launch. Upgrade note:
+  prior Tauri installers placed only the GUI in %LOCALAPPDATA%\AutoRunners; that copy can be deleted
+  manually.
+- Tag v0.1.4 was first placed at 7bdf3b1 (GUI + layout), then force-moved to 6588829 to include the
+  installer definitions before any release existed (peeled tag == 6588829). CI green on all three
+  commits (47925113332, 47928051439, 47931076266; local gates fmt/clippy -D warnings clean, 30 tests).
+- Release v0.1.4: https://github.com/LoopyLuci/AutoRunners/releases/tag/v0.1.4 carries NSIS setup
+  (sha256 567a00eb...), MSI (c08ccb1f...) and autorunners-v0.1.4-win-x64.zip (52434744...), all
+  downloaded back and SHA-256 verified identical to the local builds.
