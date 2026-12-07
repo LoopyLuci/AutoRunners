@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AutoRunners MSI (per-user, WiX v3). Build with the candle/light from the
+     Tauri cache (%LOCALAPPDATA%\tauri\WixTools314):
+       candle.exe -ext WixUtilExtension autorunners.wxs
+       light.exe  -ext WixUtilExtension autorunners.wixobj \
+         -out ..\..\target\release\bundle\msi\AutoRunners_0.1.4_x64_en-US.msi -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="AutoRunners" Language="1033" Version="0.1.4.0"
+           Manufacturer="Recharged Ideas" UpgradeCode="{7C9E2A41-5B8D-4E6F-9A1C-2D3E4F506172}">
+    <Package InstallerVersion="200" Compressed="yes" InstallScope="perUser"
+             Description="AutoRunners 0.1.4" Manufacturer="Recharged Ideas" />
+    <MajorUpgrade AllowDowngrades="no"
+                  DowngradeErrorMessage="A newer version of AutoRunners is already installed." />
+    <Media Id="1" CabinetTemplate="AutoRunners0.cab" EmbedCab="yes" />
+    <Property Id="ALLUSERS" Value="2" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="ProgramsFolder" Name="Programs">
+          <Directory Id="INSTALLDIR" Name="AutoRunners">
+            <Component Id="DaemonExe" Guid="{1A2B3C4D-5E6F-4701-8A2B-3C4D5E6F7081}">
+              <File Id="autorunnersd.exe" Name="autorunnersd.exe"
+                    Source="C:\Projects\AutoRunners\target\release\autorunnersd.exe" KeyPath="yes" />
+            </Component>
+            <Component Id="CliExe" Guid="{2B3C4D5E-6F70-4812-9B3C-4D5E6F708192}">
+              <File Id="autorunners.exe" Name="autorunners.exe"
+                    Source="C:\Projects\AutoRunners\target\release\autorunners.exe" KeyPath="yes" />
+            </Component>
+            <Component Id="GuiExe" Guid="{3C4D5E6F-7081-4923-AC4D-5E6F708192A3}">
+              <File Id="autorunners-gui.exe" Name="autorunners-gui.exe"
+                    Source="C:\Projects\AutoRunners\target\release\autorunners-gui.exe" KeyPath="yes" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Main" Title="AutoRunners" Level="1">
+      <ComponentRef Id="DaemonExe" />
+      <ComponentRef Id="CliExe" />
+      <ComponentRef Id="GuiExe" />
+    </Feature>
+  </Product>
+</Wix>
