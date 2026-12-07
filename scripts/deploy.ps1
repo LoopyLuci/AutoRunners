@@ -11,7 +11,10 @@ $p = Get-Process autorunnersd -ErrorAction SilentlyContinue
 if ($p) { $p | Stop-Process -Force; $p | % { $_.WaitForExit(15000) | Out-Null } }
 Start-Sleep 2
 Copy-Item target\release\autorunnersd.exe, target\release\autorunners.exe $dst -Force
-if (Test-Path target\release\autorunners-gui.exe) { Copy-Item target\release\autorunners-gui.exe $dst -Force }
+$guiCandidates = @('target\release\autorunners-gui.exe', 'apps\desktop\src-tauri\target\release\autorunners-gui.exe')
+if ($env:CARGO_TARGET_DIR) { $guiCandidates += Join-Path $env:CARGO_TARGET_DIR 'release\autorunners-gui.exe' }
+$gui = $guiCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($gui) { Copy-Item $gui $dst -Force }
 # Start detached from this shell (WMI), so closing the terminal never takes the service down.
 $r = Invoke-CimMethod Win32_Process -MethodName Create -Arguments @{ CommandLine = "`"$dst\autorunnersd.exe`""; CurrentDirectory = $dst }
 "autorunnersd started: pid $($r.ProcessId)"

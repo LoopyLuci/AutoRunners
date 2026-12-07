@@ -147,3 +147,25 @@ Sleep/wake:
   all online, idle, probe labels. __pycache__ is now gitignored.
 - Cosmetic: the Python MCP-HTTP and A2A test clients print an asyncio ConnectionResetError at teardown (the service
   closes the session socket); every check still passes.
+
+## 2026-12-07 11:19 ET - Step 6: Tauri GUI + docs
+- apps/desktop: Tauri 2 GUI (autorunners-gui, workspace member). Rust commands proxy the ops dispatcher via
+  ar-core Client::discover (endpoint + token re-read per call; the token never enters the webview). Frontend is
+  vanilla HTML/CSS/JS in apps/desktop/src: slot fleet table, telemetry cards + thread-budget bar + per-pool
+  sccache stats, pool cards (start/pause/resume/quick health check; mode probe/live behind a per-pool confirm),
+  GitHub registrations, recent jobs, events with kind filter, operations (recovery scan, rerun-infra dry-run/run,
+  simulate sleep/wake and stop-now behind confirms, autostart install), interfaces list, config viewer. Polls
+  status every 2 s and secondary panels every 10 s; the status pill only ever reads Ready/Starting...
+- Verified: cargo check + cargo test --workspace green (25 ar-core tests; GUI crate compiles, 0 tests);
+  `cargo build --release -p autorunners-gui` rc=0 (12,212,736 bytes). Installed to
+  %LOCALAPPDATA%\Programs\AutoRunners\autorunners-gui.exe and target\release\autorunners-gui.exe. Launched
+  (pid 212276): window "AutoRunners" responding; screenshot shows all 5 slots idle/probe/health Pass with
+  runner ids 380-384 and the telemetry panel populated with live values.
+- `node --check apps/desktop/src/main.js` OK; every frontend invoke name matches a Rust command fn exactly
+  (daemon_ping, get_status, get_config, get_interfaces, get_events, get_jobs, get_github_runners, get_logs,
+  get_telemetry, run_op).
+- README.md and docs/THREADS.md written from the verified config and benchmarks (20-thread budget split,
+  per-platform enforcement, sccache port ownership, N-scaling table).
+- scripts/deploy.ps1 now locates autorunners-gui.exe in target\release, apps\desktop\src-tauri\target\release,
+  or $CARGO_TARGET_DIR\release (first found) and installs it next to the daemon and CLI.
+- Cargo.lock grew by the Tauri dependency tree (tauri 2.13).

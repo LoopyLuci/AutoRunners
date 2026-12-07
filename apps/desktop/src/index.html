@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AutoRunners</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <h1>AutoRunners</h1>
+    <p id="metaLine" class="muted">Starting…</p>
+  </div>
+  <div class="top-actions">
+    <span id="statusPill" class="pill starting" role="status" aria-live="polite">Starting...</span>
+    <button id="refreshBtn" type="button" aria-label="Refresh all panels now">Refresh</button>
+  </div>
+</header>
+
+<div id="banner" class="banner" role="alert" hidden></div>
+
+<main>
+  <section class="panel" aria-labelledby="slotsH">
+    <h2 id="slotsH">Runner slots</h2>
+    <div class="tableWrap">
+      <table id="slotsTable">
+        <caption class="sr-only">Every AutoRunners runner slot: state, limits, current job and health</caption>
+        <thead>
+          <tr>
+            <th scope="col">Slot</th><th scope="col">Pool</th><th scope="col">Mode</th><th scope="col">State</th>
+            <th scope="col">Runner ID</th><th scope="col">CPUs</th><th scope="col">Threads</th><th scope="col">Mem limit</th>
+            <th scope="col">Current job</th><th scope="col">Health</th><th scope="col">Jobs done</th>
+            <th scope="col">CPU</th><th scope="col">RAM</th>
+          </tr>
+        </thead>
+        <tbody id="slotRows"><tr><td colspan="13">Loading…</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel" aria-labelledby="teleH">
+    <h2 id="teleH">Telemetry</h2>
+    <div class="cards" id="telemetryCards">
+      <div class="card">
+        <h3>Threads allocated</h3>
+        <p class="big" id="tThreads">…</p>
+        <div class="bar" role="img" aria-label="Thread budget usage"><div id="tThreadsBar" class="barFill"></div></div>
+      </div>
+      <div class="card"><h3>Runner CPU</h3><p class="big" id="tRunnerCpu">…</p><p class="muted">threads-worth across slots</p></div>
+      <div class="card"><h3>Runner RAM</h3><p class="big" id="tRunnerMem">…</p><p class="muted">current slot working sets</p></div>
+      <div class="card"><h3>Host CPU</h3><p class="big" id="tHostCpu">…</p><p class="muted" id="tHostCpuSub"></p></div>
+      <div class="card"><h3>Host RAM</h3><p class="big" id="tHostMem">…</p><p class="muted">used / total</p></div>
+      <div class="card"><h3>WSL VM</h3><p class="big" id="tWsl">…</p><p class="muted">processors · memory available</p></div>
+    </div>
+    <div id="sccacheList" class="muted" aria-label="sccache statistics per pool"></div>
+  </section>
+
+  <section class="panel" aria-labelledby="poolsH">
+    <h2 id="poolsH">Pools</h2>
+    <div id="poolCards" class="cards wideCards"><p class="muted">Loading…</p></div>
+    <h3 class="subhead">GitHub registrations</h3>
+    <div id="runnerList" class="muted">Loading…</div>
+  </section>
+
+  <section class="panel" aria-labelledby="jobsH">
+    <h2 id="jobsH">Recent jobs</h2>
+    <div class="tableWrap">
+      <table id="jobsTable">
+        <caption class="sr-only">Jobs AutoRunners slots have run</caption>
+        <thead>
+          <tr>
+            <th scope="col">Started</th><th scope="col">Slot</th><th scope="col">Job</th><th scope="col">Result</th>
+            <th scope="col">Verdict</th><th scope="col">Duration</th><th scope="col">Re-run</th><th scope="col">Run ID</th>
+          </tr>
+        </thead>
+        <tbody id="jobRows"><tr><td colspan="8">Loading…</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel" aria-labelledby="eventsH">
+    <div class="panelHead">
+      <h2 id="eventsH">Events</h2>
+      <label for="eventKind">Kind
+        <select id="eventKind" aria-label="Filter events by kind">
+          <option value="">All</option>
+          <option>lifecycle</option><option>health</option><option>job</option>
+          <option>recovery</option><option>power</option><option>config</option>
+          <option>interface</option><option>error</option>
+        </select>
+      </label>
+    </div>
+    <div class="tableWrap">
+      <table id="eventsTable">
+        <caption class="sr-only">Supervisor events, newest last</caption>
+        <thead><tr><th scope="col">Time</th><th scope="col">Kind</th><th scope="col">Level</th><th scope="col">Slot</th><th scope="col">Message</th></tr></thead>
+        <tbody id="eventRows"><tr><td colspan="5">Loading…</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel" aria-labelledby="opsH">
+    <h2 id="opsH">Operations</h2>
+    <div class="opsGrid">
+      <div class="opBlock">
+        <h3>Recovery</h3>
+        <button id="recoveryScanBtn" type="button" aria-label="Scan recent failed jobs and re-run infrastructure failures">Scan for infra failures</button>
+        <form id="rerunForm" aria-label="Re-run infrastructure failures of one workflow run">
+          <label>Repo <input id="rerunRepo" type="text" value="LoopyLuci/TransferDaemon" aria-label="Repository owner and name"></label>
+          <label>Run ID <input id="rerunId" type="number" min="1" required aria-label="GitHub workflow run ID"></label>
+          <label><input id="rerunDry" type="checkbox" checked> Dry run (classify only)</label>
+          <button type="submit" aria-label="Classify or re-run infrastructure failures for this run">Re-run infra failures</button>
+        </form>
+        <pre id="rerunResult" class="resultView" hidden aria-label="Re-run result"></pre>
+      </div>
+      <div class="opBlock">
+        <h3>Power simulation</h3>
+        <p class="muted">Runs the exact suspend/resume handlers Windows calls. Every slot stops or resumes.</p>
+        <label><input id="powerConfirm" type="checkbox"> I understand this stops/resumes every slot</label>
+        <div class="btnRow">
+          <button id="suspendBtn" type="button" disabled aria-label="Simulate going to sleep">Simulate sleep</button>
+          <button id="resumeBtn" type="button" disabled aria-label="Simulate waking up">Simulate wake</button>
+        </div>
+      </div>
+      <div class="opBlock">
+        <h3>Stop now</h3>
+        <p class="muted">Stops slots immediately. Running jobs are killed and re-run as infrastructure failures.</p>
+        <label>Pool
+          <select id="stopPool" aria-label="Pool to stop now">
+            <option value="">All pools</option>
+          </select>
+        </label>
+        <label><input id="stopConfirm" type="checkbox"> Confirm stop</label>
+        <button id="stopBtn" type="button" class="danger" disabled aria-label="Stop slots now">Stop now</button>
+      </div>
+      <div class="opBlock">
+        <h3>Autostart</h3>
+        <p class="muted">Installs the logon and wake scheduled tasks for this user.</p>
+        <button id="autostartBtn" type="button" aria-label="Install autostart scheduled tasks">Install autostart tasks</button>
+      </div>
+    </div>
+    <div id="opLog" class="opLog" role="status" aria-live="polite" aria-label="Operation results"></div>
+  </section>
+
+  <section class="panel" aria-labelledby="ifaceH">
+    <h2 id="ifaceH">Interfaces</h2>
+    <ul id="interfaceList" class="ifaceList"><li class="muted">Loading…</li></ul>
+  </section>
+
+  <section class="panel" aria-label="Configuration">
+    <details>
+      <summary>Configuration</summary>
+      <pre id="configView" class="configView">Loading…</pre>
+    </details>
+  </section>
+</main>
+
+<footer class="muted">
+  Local supervisor · <span id="baseLine">endpoint discovered automatically</span>
+</footer>
+
+<script src="main.js"></script>
+</body>
+</html>

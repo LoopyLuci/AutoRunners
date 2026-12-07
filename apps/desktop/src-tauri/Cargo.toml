@@ -1,0 +1,23 @@
+[package]
+name = "autorunners-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "AutoRunners desktop GUI (Tauri): fleet status, telemetry, jobs, events and pool operations"
+
+[lib]
+name = "autorunners_gui_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "autorunners-gui"
+path = "src/main.rs"
+
+[dependencies]
+tauri = { version = "2", features = [] }
+ar-core = { path = "../../../crates/ar-core" }
+serde.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
