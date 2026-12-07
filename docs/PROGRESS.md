@@ -224,3 +224,20 @@ Sleep/wake:
 - Host redeployed to the v0.1.0 binaries via deploy.ps1 -NoBuild (daemon started 17:01:36Z); all 5 slots
   live/idle/health-pass with the same runner ids (385/386 win, 388/389/390 linux). jobs_done counters are
   in-memory and reset on supervisor restart; the jobs.jsonl history persists.
+
+## 2026-12-07 12:21 ET - Post-release verification: MSI payload + sccache telemetry end-to-end
+- CI on the docs commit e09e9cc also completed success (run 47873785347). Final sweep: no TODO/FIXME in the
+  tree, no open issues/PRs, scheduled tasks Ready with last result 0, local HEAD == origin/main.
+- MSI: this shell is non-elevated, so the package was verified by administrative extraction (msiexec /a,
+  exit 0): the payload autorunners-gui.exe (12,208,128 B) extracted to PFiles\AutoRunners and launched
+  successfully (window "AutoRunners", responding). A full registered per-machine install was not performed
+  from the non-elevated shell; the NSIS installer already passed the full install/launch/uninstall cycle.
+- sccache telemetry verified end-to-end on both pools. Servers confirmed listening (WSL 4231-4233 inside the
+  slots; Windows 4251-4252, C:\ar\bin\sccache.exe). Finding: health_check on Idle/Busy slots only schedules
+  the check before the next job, and the full-health probe compile stops its own short-lived server
+  (slot.sh), so counters cannot accumulate that way. Instead, library-crate probe builds were run inside
+  slot 1 of each pool with the exact slot job env (slot .env / ctx.env()): td-linux req=16 hits=1 miss=1
+  cache=74.3 MB; td-win req=13 hits=1 miss=1 cache=78.5 MB — all reflected in daemon telemetry within one
+  30 s probe cycle. Bin-crate and incremental compilations are reported not-cacheable by sccache, as expected.
+- The td-linux pause/resume cycle used for the health check re-registered the linux slots: current GitHub
+  ids 391/392/393 (linux-3/2/1); windows unchanged at 385/386. All online/idle/live.
