@@ -30,8 +30,10 @@
                     Source="C:\Projects\AutoRunners\target\release\autorunners-gui.exe" KeyPath="yes" />
             </Component>
             <Component Id="Cleanup" Guid="{4D5E6F70-8192-4A34-BD5E-6F708192A3B4}">
+              <RegistryValue Root="HKCU" Key="Software\AutoRunners" Name="InstallDir" Value="[INSTALLDIR]" Type="string" KeyPath="yes" />
               <RemoveFile Id="CleanInstallDir" On="uninstall" Name="*" Directory="INSTALLDIR" />
               <RemoveFile Id="CleanProgramsDir" On="uninstall" Name="AutoRunners" Directory="ProgramsFolder" />
+              <RemoveFolder Id="RemoveInstallDir" Directory="INSTALLDIR" On="uninstall" />
             </Component>
           </Directory>
         </Directory>
