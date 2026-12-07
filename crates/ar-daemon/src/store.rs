@@ -99,6 +99,17 @@ impl Events {
     }
 }
 
+/// Finished-job counts per slot (the ledger is the durable history; status counters are in-memory).
+pub fn count_finished_by_slot(records: &[JobRecord]) -> std::collections::BTreeMap<String, u64> {
+    let mut m = std::collections::BTreeMap::new();
+    for j in records {
+        if j.finished.is_some() {
+            *m.entry(j.slot.clone()).or_insert(0) += 1;
+        }
+    }
+    m
+}
+
 pub struct Jobs {
     path: PathBuf,
     pub list: Mutex<Vec<JobRecord>>,
@@ -145,6 +156,10 @@ impl Jobs {
         {
             let _ = writeln!(f, "{}", serde_json::to_string(&j).unwrap());
         }
+    }
+    /// Finished-job counts per slot, for seeding status counters at startup.
+    pub fn count_by_slot(&self) -> std::collections::BTreeMap<String, u64> {
+        count_finished_by_slot(&self.list.lock())
     }
 }
 
@@ -196,5 +211,45 @@ impl LedgerFile {
         if std::fs::write(&tmp, serde_json::to_vec_pretty(&*l).unwrap()).is_ok() {
             let _ = std::fs::rename(&tmp, &self.path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(slot: &str, finished: bool) -> JobRecord {
+        JobRecord {
+            slot: slot.into(),
+            repo: "LoopyLuci/TransferDaemon".into(),
+            name: "job".into(),
+            started: Utc::now(),
+            finished: finished.then_some(Utc::now()),
+            result: "Succeeded".into(),
+            duration_s: None,
+            run_id: None,
+            job_id: None,
+            verdict: None,
+            rerun: false,
+        }
+    }
+
+    #[test]
+    fn counts_only_finished_jobs_per_slot() {
+        let recs = vec![
+            rec("ar-shivati-td-linux-1", true),
+            rec("ar-shivati-td-linux-1", true),
+            rec("ar-shivati-td-linux-1", false),
+            rec("ar-shivati-td-win-1", true),
+        ];
+        let m = count_finished_by_slot(&recs);
+        assert_eq!(m.get("ar-shivati-td-linux-1"), Some(&2));
+        assert_eq!(m.get("ar-shivati-td-win-1"), Some(&1));
+        assert_eq!(m.len(), 2);
+    }
+
+    #[test]
+    fn empty_ledger_counts_nothing() {
+        assert!(count_finished_by_slot(&[]).is_empty());
     }
 }

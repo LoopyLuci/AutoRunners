@@ -232,5 +232,15 @@ async fn sccache_loop(d: D) {
         for (k, v) in agg {
             cur.insert(k, v);
         }
+        let snapshot = cur.clone();
+        drop(cur);
+        // Persist last-known stats so a supervisor restart doesn't zero the display
+        // before the first probe of the (restarted) servers lands.
+        if let Ok(s) = serde_json::to_string(&snapshot) {
+            let tmp = d.data.join("sccache-state.tmp");
+            if std::fs::write(&tmp, s).is_ok() {
+                let _ = std::fs::rename(&tmp, d.data.join("sccache-state.json"));
+            }
+        }
     }
 }

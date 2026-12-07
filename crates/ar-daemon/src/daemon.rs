@@ -95,6 +95,13 @@ impl Daemon {
         let gh = Gh::new(&cfg.host.gh);
         let (gtx, _) = watch::channel(0);
         let (ttx, _) = tokio::sync::broadcast::channel(64);
+        // Last-known sccache stats from before a restart (persisted by the probe loop);
+        // the live servers' counters restart with them, so this only bridges the gap.
+        let sccache_seed: BTreeMap<String, SccacheStats> =
+            std::fs::read_to_string(data.join("sccache-state.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
         Arc::new(Daemon {
             events: Events::open(data.join("events.jsonl")),
             jobs: Jobs::open(data.join("jobs.jsonl")),
@@ -113,7 +120,7 @@ impl Daemon {
             scan_lock: tokio::sync::Mutex::new(()),
             host_cpus: host_cpus(),
             tele_tx: ttx,
-            sccache: RwLock::new(BTreeMap::new()),
+            sccache: RwLock::new(sccache_seed),
         })
     }
 
@@ -191,6 +198,7 @@ impl Daemon {
                 }
             }
         }
+        let done_counts = self.jobs.count_by_slot();
         for (n, c) in want {
             if slots.contains_key(&n) {
                 continue;
@@ -211,7 +219,7 @@ impl Daemon {
                 runner_id: None,
                 job: None,
                 health: None,
-                jobs_done: 0,
+                jobs_done: done_counts.get(&n).copied().unwrap_or(0),
                 infra_failures_in_row: 0,
                 cpu_percent: 0.0,
                 memory_mb: 0.0,
