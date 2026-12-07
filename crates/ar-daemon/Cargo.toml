@@ -27,6 +27,7 @@ futures-util = "0.3"
 tokio-stream = { version = "0.1", features = ["sync"] }
 async-stream = "0.3"
 sysinfo = "0.37"
+reqwest.workspace = true
 rand = "0.9"
 parking_lot = "0.12"
 regex = "1"

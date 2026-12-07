@@ -304,6 +304,37 @@ pub fn rm_rf(p: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Download URL of the rustup primer (rustup-init) for a platform.
+fn rustup_init_url(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Windows => {
+            "https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe"
+        }
+        Platform::Wsl => {
+            "https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init"
+        }
+    }
+}
+
+/// Where the rustup primer lives in the shared Windows cargo bin ({base} is the pool root's parent).
+fn windows_primer_path(base: &str) -> String {
+    format!(r"{base}\rust\cargo\bin\rustup.exe")
+}
+
+/// Where the rustup primer lives in a WSL slot user's home.
+fn wsl_primer_path(user: &str) -> String {
+    format!("/home/{user}/.cargo/bin/rustup")
+}
+
+/// bash script (run as root in the distro) restoring the primer only when it is missing/broken.
+fn wsl_heal_script(user: &str) -> String {
+    let p = wsl_primer_path(user);
+    format!(
+        "P={p}\nif ! \"$P\" --version >/dev/null 2>&1; then\n  mkdir -p \"$(dirname \"$P\")\"\n  curl --proto '=https' --tlsv1.2 -sSf {} -o \"$P.tmp\"\n  chmod +x \"$P.tmp\" && mv \"$P.tmp\" \"$P\"\n  chown {user}:{user} \"$P\"\nfi\n\"$P\" --version >/dev/null\n",
+        rustup_init_url(Platform::Wsl)
+    )
+}
+
 // ---------------------------------------------------------------- prepare
 pub async fn prepare(ctx: &SlotCtx, gh: &crate::github::Gh) -> Result<()> {
     match ctx.pool.platform {
@@ -329,6 +360,13 @@ pub async fn prepare(ctx: &SlotCtx, gh: &crate::github::Gh) -> Result<()> {
             .await?;
             if rc != 0 {
                 bail!("prepare failed: {o}");
+            }
+            // Self-heal a missing/broken rustup primer (deleted under us once by job-time tooling;
+            // the shims in ~/.cargo/bin dangle without it and every slot then fails health).
+            let script = wsl_heal_script(ctx.user());
+            let (rc, o) = wsl(ctx.distro(), "root", &["bash", "-c", &script], None, 180).await?;
+            if rc != 0 {
+                bail!("rustup primer self-heal failed: {o}");
             }
             Ok(())
         }
@@ -391,6 +429,31 @@ pub async fn prepare(ctx: &SlotCtx, gh: &crate::github::Gh) -> Result<()> {
             }
             if let Some(sd) = ctx.env().get("SCCACHE_DIR") {
                 std::fs::create_dir_all(sd)?;
+            }
+            // Self-heal a missing/broken rustup primer (see the WSL note): without it the shims in
+            // {base}\rust\cargo\bin dangle and health fails at `rustc +toolchain` / `cargo run`.
+            {
+                let primer = windows_primer_path(&ctx.base());
+                let env = ctx.env();
+                let cwd = d.display().to_string();
+                let (rc, _) = run_cmd("rustup", &["--version"], &env, &cwd, 30).await;
+                if rc != 0 {
+                    if let Some(parent) = Path::new(&primer).parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    let resp = reqwest::get(rustup_init_url(Platform::Windows))
+                        .await
+                        .context("downloading rustup primer")?;
+                    let resp = resp
+                        .error_for_status()
+                        .context("downloading rustup primer")?;
+                    let bytes = resp.bytes().await.context("reading rustup primer body")?;
+                    std::fs::write(&primer, &bytes).context("installing rustup primer")?;
+                    let (rc2, o2) = run_cmd("rustup", &["--version"], &env, &cwd, 30).await;
+                    if rc2 != 0 {
+                        bail!("rustup primer restored but still not runnable: {o2}");
+                    }
+                }
             }
             std::fs::write(d.join(".env"), ctx.env_file())?;
             std::fs::write(
@@ -993,5 +1056,43 @@ pub async fn provision(ctx: &SlotCtx, gh: &crate::github::Gh) -> Result<String> 
             }
             Ok(log.join("\n"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rustup_init_urls_are_the_official_static_dist() {
+        assert_eq!(
+            rustup_init_url(Platform::Windows),
+            "https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe"
+        );
+        assert_eq!(
+            rustup_init_url(Platform::Wsl),
+            "https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init"
+        );
+    }
+
+    #[test]
+    fn primer_paths_match_slot_layouts() {
+        assert_eq!(
+            windows_primer_path(r"C:\ar"),
+            r"C:\ar\rust\cargo\bin\rustup.exe"
+        );
+        assert_eq!(
+            wsl_primer_path("gh-runner"),
+            "/home/gh-runner/.cargo/bin/rustup"
+        );
+    }
+
+    #[test]
+    fn wsl_heal_script_restores_only_a_broken_primer() {
+        let s = wsl_heal_script("gh-runner");
+        assert!(s.contains("P=/home/gh-runner/.cargo/bin/rustup"), "{s}");
+        assert!(s.contains(rustup_init_url(Platform::Wsl)), "{s}");
+        assert!(s.contains("chown gh-runner:gh-runner"), "{s}");
+        assert!(s.contains("if ! \"$P\" --version"), "{s}");
     }
 }
