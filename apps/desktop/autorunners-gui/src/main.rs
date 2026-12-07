@@ -693,69 +693,75 @@ impl GuiApp {
             .as_ref()
             .map(|s| s["telemetry"].clone())
             .unwrap_or_else(|| Value::Null);
-        ui.horizontal_wrapped(|ui| {
-            let alloc = api::num(&t["threads_allocated"]);
-            let budget = api::num(&t["thread_budget"]);
-            Self::kpi(
-                ui,
-                "Threads allocated",
-                &format!("{} / {}", alloc as i64, budget as i64),
-                None,
-                Some(if budget > 0.0 {
-                    (alloc / budget).clamp(0.0, 1.0) as f32
-                } else {
-                    0.0
-                }),
-            );
-            Self::kpi(
-                ui,
-                "Runner CPU",
-                &format!("{:.2} threads", api::num(&t["runner_cpu_threads"])),
-                None,
-                None,
-            );
-            Self::kpi(
-                ui,
-                "Runner RAM",
-                &api::fmt_mb(api::num(&t["runner_mem_mb"])),
-                None,
-                None,
-            );
-            Self::kpi(
-                ui,
-                "Host CPU",
-                &format!("{:.0}%", api::num(&t["host_cpu_percent"])),
-                Some(&format!("across {} host threads", t["host_threads"])),
-                None,
-            );
-            Self::kpi(
-                ui,
-                "Host RAM",
-                &format!(
-                    "{} / {}",
-                    api::fmt_mb(api::num(&t["host_mem_used_mb"])),
-                    api::fmt_mb(api::num(&t["host_mem_total_mb"]))
-                ),
-                None,
-                None,
-            );
-            Self::kpi(
-                ui,
-                "WSL VM",
-                &format!(
-                    "{} vCPU · {} free",
-                    t["wsl_vm_cpus"],
-                    api::fmt_mb(api::num(&t["wsl_vm_mem_avail_mb"]))
-                ),
-                Some(&format!(
-                    "of {} total",
-                    api::fmt_mb(api::num(&t["wsl_vm_mem_total_mb"]))
-                )),
-                None,
-            );
-            self.sparkline(ui);
-        });
-        ui.add_space(12.0);
+        egui::Grid::new("kpi_grid")
+            .spacing([8.0, 8.0])
+            .num_columns(3)
+            .show(ui, |ui| {
+                let alloc = api::num(&t["threads_allocated"]);
+                let budget = api::num(&t["thread_budget"]);
+                Self::kpi(
+                    ui,
+                    "Threads allocated",
+                    &format!("{} / {}", alloc as i64, budget as i64),
+                    None,
+                    Some(if budget > 0.0 {
+                        (alloc / budget).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    }),
+                );
+                Self::kpi(
+                    ui,
+                    "Runner CPU",
+                    &format!("{:.2} threads", api::num(&t["runner_cpu_threads"])),
+                    None,
+                    None,
+                );
+                Self::kpi(
+                    ui,
+                    "Runner RAM",
+                    &api::fmt_mb(api::num(&t["runner_mem_mb"])),
+                    None,
+                    None,
+                );
+                ui.end_row();
+                Self::kpi(
+                    ui,
+                    "Host CPU",
+                    &format!("{:.0}%", api::num(&t["host_cpu_percent"])),
+                    Some(&format!("across {} host threads", t["host_threads"])),
+                    None,
+                );
+                Self::kpi(
+                    ui,
+                    "Host RAM",
+                    &format!(
+                        "{} / {}",
+                        api::fmt_mb(api::num(&t["host_mem_used_mb"])),
+                        api::fmt_mb(api::num(&t["host_mem_total_mb"]))
+                    ),
+                    None,
+                    None,
+                );
+                Self::kpi(
+                    ui,
+                    "WSL VM",
+                    &format!(
+                        "{} vCPU · {} free",
+                        t["wsl_vm_cpus"],
+                        api::fmt_mb(api::num(&t["wsl_vm_mem_avail_mb"]))
+                    ),
+                    Some(&format!(
+                        "of {} total",
+                        api::fmt_mb(api::num(&t["wsl_vm_mem_total_mb"]))
+                    )),
+                    None,
+                );
+                ui.end_row();
+            });
+        ui.add_space(8.0);
+        self.sparkline(ui);
+        ui.add_space(4.0);
         ui.label(egui::RichText::new("Runner slots").strong().size(16.0));
         egui::ScrollArea::horizontal()
             .auto_shrink([false, false])
