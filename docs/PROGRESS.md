@@ -269,3 +269,25 @@ Sleep/wake:
   api-token and daemon.json intact, daemon ping OK, runners unaffected (393/392/391/386/385 online/idle).
   The deploy.ps1 copy under %LOCALAPPDATA%\Programs\AutoRunners remains the primary install path.
 - This closes the last open verification item; nothing else outstanding.
+
+## 2026-12-07 13:53 ET - Incident: rustup primer deleted during first big TD core run; repaired
+- 18:19Z TD core run 47889330567 landed real jobs on td-linux-1/2/3 + td-win-1 (fuzz-smoke Failed on
+  linux-1; the other three Succeeded). Immediately after those jobs, post-job health checks failed on all
+  four slots and quarantined them: WSL slots reported "rustup not runnable; rustc/cargo not found",
+  td-win-1 "cannot start rustc/cargo (os error 2)". td-win-2 looked healthy only because Idle slots defer
+  health checks; it shared the same broken rustup home.
+- Root cause: the rustup primer binary was deleted from both shared rustup homes at job time —
+  /home/gh-runner/.cargo/bin/rustup (td-ci) and C:\ar\rust\cargo\bin\rustup.exe — leaving dangling shims
+  while toolchains and settings stayed intact (direct toolchain rustc worked throughout). The deleter is
+  not determined: timing fits the jobs' toolchain-setup steps and/or the co-resident sbx sandbox runner
+  registered on this repo (sbx-linux-1796667656-4648, labels self-hosted/Linux/X64/sandbox/wsl-server).
+  No AutoRunners op ran between job start and the failures.
+- Repair (done): restored rustup-init 1.29.3 primers in both homes, verified rustup/cargo/rustc under
+  slot PATHs, forced synchronous full health checks (23/23 per linux slot, 12/12 on td-win-1), and the
+  slots re-registered live/idle/health-pass (linux 397/398/399, td-win-1 400, td-win-2 unchanged 385),
+  agreeing on supervisor status and the GitHub LIST. Real-job sccache counters are now visible
+  (td-linux req=177 hits=4 cache=148.5 MB from the core jobs).
+- Recommended hardening (not yet done): make prepare() self-heal a missing primer (probe
+  `rustup --version`, re-download the primer if absent) so a recurrence quarantines nothing; and decide
+  whether TD workflows should target [self-hosted, autorunners, ...] labels instead of generic
+  [self-hosted, Linux, X64], which currently also matches the sbx sandbox fleet.
