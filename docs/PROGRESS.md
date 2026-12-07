@@ -258,3 +258,14 @@ Sleep/wake:
   uninstall cycle; and the package hash is recorded in the release notes. If the user wants the per-machine
   cycle run, it needs one elevated msiexec /i + uninstall.exe /S performed interactively.
 - Not-applicable checks: no TODO/FIXME in the tree, no open issues/PRs, nothing else outstanding.
+
+## 2026-12-07 12:57 ET - MSI per-machine cycle verified (elevation via interactive UAC)
+- With the user present to approve the UAC prompt, the full elevated MSI cycle ran from the v0.1.0 package
+  (product {81582959-FAF1-4762-A071-E9CAA43AFA6F}): msiexec /i exit 0, the installed
+  autorunners-gui.exe launched (window "AutoRunners", responding), msiexec /x exit 0, and both the exe and
+  the registry entry were gone afterwards.
+- Install location is %LOCALAPPDATA%\AutoRunners\ — the same folder as daemon runtime state — for both the
+  MSI and NSIS installers (Tauri per-user default). Uninstall was verified non-destructive both times:
+  api-token and daemon.json intact, daemon ping OK, runners unaffected (393/392/391/386/385 online/idle).
+  The deploy.ps1 copy under %LOCALAPPDATA%\Programs\AutoRunners remains the primary install path.
+- This closes the last open verification item; nothing else outstanding.
