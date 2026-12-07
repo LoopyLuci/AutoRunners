@@ -26,8 +26,12 @@ pub struct OpRequest {
 fn obj(props: Value, required: &[&str]) -> Value {
     json!({"type": "object", "properties": props, "required": required, "additionalProperties": false})
 }
-fn pool_opt() -> Value { json!({"type": "string", "description": "Pool id. Omit for every pool."}) }
-fn confirm() -> Value { json!({"type": "boolean", "description": "Must be true: this action is destructive."}) }
+fn pool_opt() -> Value {
+    json!({"type": "string", "description": "Pool id. Omit for every pool."})
+}
+fn confirm() -> Value {
+    json!({"type": "boolean", "description": "Must be true: this action is destructive."})
+}
 
 pub fn ops() -> Vec<OpSpec> {
     let none = || obj(json!({}), &[]);
@@ -67,13 +71,17 @@ pub fn ops() -> Vec<OpSpec> {
     ]
 }
 
-pub fn find(name: &str) -> Option<OpSpec> { ops().into_iter().find(|o| o.name == name) }
+pub fn find(name: &str) -> Option<OpSpec> {
+    ops().into_iter().find(|o| o.name == name)
+}
 
 /// Refuse destructive ops without confirm=true. Shared by every interface.
 pub fn check_confirm(name: &str, params: &Value) -> Result<(), String> {
     let spec = find(name).ok_or_else(|| format!("unknown operation '{name}'"))?;
     if spec.destructive && params.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
-        return Err(format!("'{name}' is destructive: repeat it with confirm=true (CLI: --yes)"));
+        return Err(format!(
+            "'{name}' is destructive: repeat it with confirm=true (CLI: --yes)"
+        ));
     }
     Ok(())
 }
@@ -83,8 +91,12 @@ pub fn openapi(version: &str) -> Value {
     let mut paths = serde_json::Map::new();
     for o in ops() {
         let mut params = vec![];
-        if o.path.contains("{pool}") { params.push(json!({"name": "pool", "in": "path", "required": true, "schema": {"type": "string"}})); }
-        if o.path.contains("{repo}") { params.push(json!({"name": "repo", "in": "path", "required": true, "description": "owner~name (slash replaced by ~) or URL-encoded owner/name", "schema": {"type": "string"}})); }
+        if o.path.contains("{pool}") {
+            params.push(json!({"name": "pool", "in": "path", "required": true, "schema": {"type": "string"}}));
+        }
+        if o.path.contains("{repo}") {
+            params.push(json!({"name": "repo", "in": "path", "required": true, "description": "owner~name (slash replaced by ~) or URL-encoded owner/name", "schema": {"type": "string"}}));
+        }
         let mut op = json!({
             "operationId": o.name, "summary": o.title, "description": o.summary,
             "tags": [if o.read_only {"read"} else if o.destructive {"destructive"} else {"control"}],
@@ -96,10 +108,13 @@ pub fn openapi(version: &str) -> Value {
         if o.method == "GET" {
             if let Some(props) = o.params.get("properties").and_then(|p| p.as_object()) {
                 let arr = op["parameters"].as_array_mut().unwrap();
-                for (k, v) in props { arr.push(json!({"name": k, "in": "query", "required": false, "schema": v})); }
+                for (k, v) in props {
+                    arr.push(json!({"name": k, "in": "query", "required": false, "schema": v}));
+                }
             }
         } else {
-            op["requestBody"] = json!({"required": false, "content": {"application/json": {"schema": o.params}}});
+            op["requestBody"] =
+                json!({"required": false, "content": {"application/json": {"schema": o.params}}});
         }
         let entry = paths.entry(o.path.to_string()).or_insert_with(|| json!({}));
         entry[o.method.to_lowercase()] = op;
@@ -125,15 +140,31 @@ pub fn openapi(version: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test] fn names_unique() { let mut n: Vec<_> = ops().iter().map(|o| o.name).collect(); let l = n.len(); n.sort(); n.dedup(); assert_eq!(l, n.len()); }
-    #[test] fn destructive_needs_confirm() {
+    #[test]
+    fn names_unique() {
+        let mut n: Vec<_> = ops().iter().map(|o| o.name).collect();
+        let l = n.len();
+        n.sort();
+        n.dedup();
+        assert_eq!(l, n.len());
+    }
+    #[test]
+    fn destructive_needs_confirm() {
         assert!(check_confirm("repo_remove", &json!({"repo": "a/b"})).is_err());
         assert!(check_confirm("repo_remove", &json!({"repo": "a/b", "confirm": true})).is_ok());
         assert!(check_confirm("status", &json!({})).is_ok());
         assert!(check_confirm("nope", &json!({})).is_err());
     }
-    #[test] fn openapi_has_every_op() {
-        let d = openapi("t"); let s = d.to_string();
-        for o in ops() { assert!(s.contains(&format!("\"operationId\":\"{}\"", o.name)), "{}", o.name); }
+    #[test]
+    fn openapi_has_every_op() {
+        let d = openapi("t");
+        let s = d.to_string();
+        for o in ops() {
+            assert!(
+                s.contains(&format!("\"operationId\":\"{}\"", o.name)),
+                "{}",
+                o.name
+            );
+        }
     }
 }

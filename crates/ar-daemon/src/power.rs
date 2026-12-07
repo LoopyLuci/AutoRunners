@@ -8,9 +8,21 @@ pub fn start(d: D) {
     #[cfg(windows)]
     {
         let tx2 = tx.clone();
-        match crate::win::register_power(Box::new(move |k| { let _ = tx2.send(k); })) {
-            Ok(_) => d.ev("power", "info", None, "listening for Windows suspend/resume notifications"),
-            Err(e) => d.ev("power", "error", None, format!("could not register for power notifications: {e}")),
+        match crate::win::register_power(Box::new(move |k| {
+            let _ = tx2.send(k);
+        })) {
+            Ok(_) => d.ev(
+                "power",
+                "info",
+                None,
+                "listening for Windows suspend/resume notifications",
+            ),
+            Err(e) => d.ev(
+                "power",
+                "error",
+                None,
+                format!("could not register for power notifications: {e}"),
+            ),
         }
     }
     let _ = tx;
@@ -20,10 +32,14 @@ pub fn start(d: D) {
             #[cfg(windows)]
             match k {
                 crate::win::PBT_APMSUSPEND => d2.on_suspend("Windows PBT_APMSUSPEND").await,
-                crate::win::PBT_APMRESUMEAUTOMATIC | crate::win::PBT_APMRESUMESUSPEND => { let d3 = d2.clone(); tokio::spawn(async move { d3.on_resume("Windows PBT_APMRESUME").await }); }
+                crate::win::PBT_APMRESUMEAUTOMATIC | crate::win::PBT_APMRESUMESUSPEND => {
+                    let d3 = d2.clone();
+                    tokio::spawn(async move { d3.on_resume("Windows PBT_APMRESUME").await });
+                }
                 _ => {}
             }
-            #[cfg(not(windows))] let _ = k;
+            #[cfg(not(windows))]
+            let _ = k;
         }
     });
     // Watchdog: if the wall clock jumps far past our 5 s tick, the PC slept (or the process was frozen).
@@ -34,7 +50,13 @@ pub fn start(d: D) {
             let now = chrono::Utc::now();
             let gap = (now - last).num_seconds();
             last = now;
-            if gap > 90 { let d3 = d.clone(); tokio::spawn(async move { d3.on_resume(&format!("clock jumped {gap}s (missed wake notification)")).await }); }
+            if gap > 90 {
+                let d3 = d.clone();
+                tokio::spawn(async move {
+                    d3.on_resume(&format!("clock jumped {gap}s (missed wake notification)"))
+                        .await
+                });
+            }
         }
     });
 }

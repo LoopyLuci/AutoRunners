@@ -22,7 +22,11 @@ pub enum SlotState {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct CheckResult { pub status: String, pub name: String, pub detail: String }
+pub struct CheckResult {
+    pub status: String,
+    pub name: String,
+    pub detail: String,
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct HealthReport {
@@ -34,7 +38,10 @@ pub struct HealthReport {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
-pub struct CurrentJob { pub name: String, pub started: Option<DateTime<Utc>> }
+pub struct CurrentJob {
+    pub name: String,
+    pub started: Option<DateTime<Utc>>,
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SlotStatus {

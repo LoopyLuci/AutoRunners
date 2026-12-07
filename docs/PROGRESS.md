@@ -203,3 +203,12 @@ Sleep/wake:
 - First live job: 16:38:27Z td-linux-2 ran 'core files match Transferd main' -> Succeeded at 16:38:38Z
   (jobs_done=2). It compiled nothing (11 s consistency check), so sccache telemetry legitimately still reads
   0 requests; the counters will move on the first build job. td-linux-2 has since re-registered (GitHub id 390).
+
+## 2026-12-07 11:48 ET - CI + format/clippy gates; v0.1.0 next
+- Whole workspace rustfmt-formatted (22 files, whitespace only) and 8 clippy lints fixed
+  (items_after_test_module, unnecessary_cast, 4x print_literal, useless_format, manual_is_multiple_of).
+  Gates green locally: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo test --workspace` (25 passed).
+- .github/workflows/ci.yml: windows-latest job running the same three gates on push/PR to main.
+- Next: watch the first CI run green on this commit, rebuild the bundles from the formatted tree, tag
+  v0.1.0 and publish the GitHub Release with the NSIS+MSI assets.

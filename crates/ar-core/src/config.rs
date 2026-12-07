@@ -27,7 +27,9 @@ pub struct Host {
     #[serde(default = "d_gh")]
     pub gh: String,
 }
-fn d_gh() -> String { "gh".into() }
+fn d_gh() -> String {
+    "gh".into()
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Budget {
@@ -42,7 +44,9 @@ pub struct Budget {
     pub wsl_vm_processors: u32,
     pub wsl_vm_memory_mb: u64,
 }
-fn d_wbase() -> u32 { 12 }
+fn d_wbase() -> u32 {
+    12
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Recovery {
@@ -55,7 +59,15 @@ pub struct Recovery {
     pub lookback_hours: i64,
 }
 impl Default for Recovery {
-    fn default() -> Self { Self { auto_rerun: true, max_run_attempts: 3, poll_secs: 60, quarantine_after: 2, lookback_hours: 12 } }
+    fn default() -> Self {
+        Self {
+            auto_rerun: true,
+            max_run_attempts: 3,
+            poll_secs: 60,
+            quarantine_after: 2,
+            lookback_hours: 12,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -65,7 +77,14 @@ pub struct Health {
     /// after an infra failure, and at least this often.
     pub full_check_every_mins: u64,
 }
-impl Default for Health { fn default() -> Self { Self { min_free_disk_gb: 15, full_check_every_mins: 120 } } }
+impl Default for Health {
+    fn default() -> Self {
+        Self {
+            min_free_disk_gb: 15,
+            full_check_every_mins: 120,
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Interfaces {
@@ -77,7 +96,15 @@ pub struct Interfaces {
     pub acp_comm: bool,
 }
 impl Default for Interfaces {
-    fn default() -> Self { Self { bind: "127.0.0.1:47800".into(), rest: true, mcp_http: true, a2a: true, acp_comm: true } }
+    fn default() -> Self {
+        Self {
+            bind: "127.0.0.1:47800".into(),
+            rest: true,
+            mcp_http: true,
+            a2a: true,
+            acp_comm: true,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -87,17 +114,25 @@ pub struct Repo {
     #[serde(default = "d_true")]
     pub enabled: bool,
 }
-fn d_true() -> bool { true }
+fn d_true() -> bool {
+    true
+}
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
-pub enum Platform { Windows, Wsl }
+pub enum Platform {
+    Windows,
+    Wsl,
+}
 
 /// live: registered with the labels real workflows ask for. probe: registered only with
 /// `autorunners-probe` + its own name (no default labels), so it can run smoke jobs but never real ones.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub enum Mode { Live, Probe }
+pub enum Mode {
+    Live,
+    Probe,
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Pool {
@@ -128,19 +163,39 @@ pub struct Pool {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
 }
-fn d_sc() -> u32 { 20 }
+fn d_sc() -> u32 {
+    20
+}
 
 impl Pool {
-    pub fn total_threads(&self) -> u32 { if self.enabled { self.count * self.threads_per_runner } else { 0 } }
-    pub fn total_memory_mb(&self) -> u64 { if self.enabled { self.count as u64 * self.memory_mb_per_runner } else { 0 } }
-    pub fn runner_name(&self, host: &str, n: u32) -> String { format!("ar-{}-{}-{}", host.to_lowercase(), self.id, n) }
+    pub fn total_threads(&self) -> u32 {
+        if self.enabled {
+            self.count * self.threads_per_runner
+        } else {
+            0
+        }
+    }
+    pub fn total_memory_mb(&self) -> u64 {
+        if self.enabled {
+            self.count as u64 * self.memory_mb_per_runner
+        } else {
+            0
+        }
+    }
+    pub fn runner_name(&self, host: &str, n: u32) -> String {
+        format!("ar-{}-{}-{}", host.to_lowercase(), self.id, n)
+    }
     pub fn labels_for(&self, host: &str, n: u32) -> (Vec<String>, bool) {
         let name = self.runner_name(host, n);
         match self.mode {
             Mode::Probe => (vec!["autorunners-probe".into(), name], true),
             Mode::Live => {
                 let mut l: Vec<String> = vec!["autorunners".into(), host.to_lowercase(), name];
-                for x in &self.labels { if !l.contains(x) { l.push(x.clone()); } }
+                for x in &self.labels {
+                    if !l.contains(x) {
+                        l.push(x.clone());
+                    }
+                }
                 (l, false)
             }
         }
@@ -148,21 +203,53 @@ impl Pool {
 }
 
 impl Config {
-    pub fn from_toml(s: &str) -> anyhow::Result<Self> { Ok(toml::from_str(s)?) }
-    pub fn to_toml(&self) -> anyhow::Result<String> { Ok(toml::to_string_pretty(self)?) }
-    pub fn total_threads(&self) -> u32 { self.pools.iter().filter(|p| self.repo_enabled(&p.repo)).map(|p| p.total_threads()).sum() }
-    pub fn total_memory_mb(&self) -> u64 { self.pools.iter().filter(|p| self.repo_enabled(&p.repo)).map(|p| p.total_memory_mb()).sum() }
-    pub fn repo_enabled(&self, slug: &str) -> bool { self.repos.iter().any(|r| r.slug == slug && r.enabled) }
-    pub fn pool(&self, id: &str) -> Option<&Pool> { self.pools.iter().find(|p| p.id == id) }
+    pub fn from_toml(s: &str) -> anyhow::Result<Self> {
+        Ok(toml::from_str(s)?)
+    }
+    pub fn to_toml(&self) -> anyhow::Result<String> {
+        Ok(toml::to_string_pretty(self)?)
+    }
+    pub fn total_threads(&self) -> u32 {
+        self.pools
+            .iter()
+            .filter(|p| self.repo_enabled(&p.repo))
+            .map(|p| p.total_threads())
+            .sum()
+    }
+    pub fn total_memory_mb(&self) -> u64 {
+        self.pools
+            .iter()
+            .filter(|p| self.repo_enabled(&p.repo))
+            .map(|p| p.total_memory_mb())
+            .sum()
+    }
+    pub fn repo_enabled(&self, slug: &str) -> bool {
+        self.repos.iter().any(|r| r.slug == slug && r.enabled)
+    }
+    pub fn pool(&self, id: &str) -> Option<&Pool> {
+        self.pools.iter().find(|p| p.id == id)
+    }
 
     /// Every rule a config must satisfy before the supervisor accepts it. Returns all problems, not just the first.
     pub fn validate(&self, host_logical_cpus: u32) -> Vec<String> {
         let mut e = Vec::new();
-        if self.budget.max_threads == 0 { e.push("budget.max_threads must be > 0".into()); }
+        if self.budget.max_threads == 0 {
+            e.push("budget.max_threads must be > 0".into());
+        }
         let t = self.total_threads();
-        if t > self.budget.max_threads { e.push(format!("pools use {t} threads, over the budget of {}", self.budget.max_threads)); }
+        if t > self.budget.max_threads {
+            e.push(format!(
+                "pools use {t} threads, over the budget of {}",
+                self.budget.max_threads
+            ));
+        }
         let m = self.total_memory_mb();
-        if m > self.budget.max_memory_mb { e.push(format!("pools reserve {m} MB, over the budget of {} MB", self.budget.max_memory_mb)); }
+        if m > self.budget.max_memory_mb {
+            e.push(format!(
+                "pools reserve {m} MB, over the budget of {} MB",
+                self.budget.max_memory_mb
+            ));
+        }
         let mut ids = BTreeSet::new();
         let mut roots = BTreeSet::new();
         let mut ports: BTreeSet<(String, u32, u32)> = BTreeSet::new();
@@ -170,41 +257,114 @@ impl Config {
         let mut wsl: BTreeMap<String, (u32, u64)> = BTreeMap::new();
         let re = regex::Regex::new(r"^[a-z0-9][a-z0-9-]{0,23}$").unwrap();
         for r in &self.repos {
-            if r.slug.split('/').count() != 2 || r.slug.contains(' ') { e.push(format!("repo '{}' must be owner/name", r.slug)); }
+            if r.slug.split('/').count() != 2 || r.slug.contains(' ') {
+                e.push(format!("repo '{}' must be owner/name", r.slug));
+            }
         }
         for p in &self.pools {
-            if !re.is_match(&p.id) { e.push(format!("pool id '{}' must be lowercase letters, digits, dashes (max 24)", p.id)); }
-            if !ids.insert(p.id.clone()) { e.push(format!("duplicate pool id '{}'", p.id)); }
-            if !self.repos.iter().any(|r| r.slug == p.repo) { e.push(format!("pool '{}' uses repo '{}', which is not in [[repo]]", p.id, p.repo)); }
-            if p.count > 16 { e.push(format!("pool '{}': count {} is over 16", p.id, p.count)); }
-            if p.enabled && p.count > 0 && p.threads_per_runner == 0 { e.push(format!("pool '{}': threads_per_runner must be > 0", p.id)); }
-            if p.enabled && p.count > 0 && p.memory_mb_per_runner < 1024 { e.push(format!("pool '{}': memory_mb_per_runner must be >= 1024", p.id)); }
-            if !roots.insert(p.root.to_lowercase()) { e.push(format!("pool '{}': root {} is shared with another pool", p.id, p.root)); }
-            if p.sccache && p.sccache_port == 0 { e.push(format!("pool '{}': sccache needs a sccache_port", p.id)); }
+            if !re.is_match(&p.id) {
+                e.push(format!(
+                    "pool id '{}' must be lowercase letters, digits, dashes (max 24)",
+                    p.id
+                ));
+            }
+            if !ids.insert(p.id.clone()) {
+                e.push(format!("duplicate pool id '{}'", p.id));
+            }
+            if !self.repos.iter().any(|r| r.slug == p.repo) {
+                e.push(format!(
+                    "pool '{}' uses repo '{}', which is not in [[repo]]",
+                    p.id, p.repo
+                ));
+            }
+            if p.count > 16 {
+                e.push(format!("pool '{}': count {} is over 16", p.id, p.count));
+            }
+            if p.enabled && p.count > 0 && p.threads_per_runner == 0 {
+                e.push(format!("pool '{}': threads_per_runner must be > 0", p.id));
+            }
+            if p.enabled && p.count > 0 && p.memory_mb_per_runner < 1024 {
+                e.push(format!(
+                    "pool '{}': memory_mb_per_runner must be >= 1024",
+                    p.id
+                ));
+            }
+            if !roots.insert(p.root.to_lowercase()) {
+                e.push(format!(
+                    "pool '{}': root {} is shared with another pool",
+                    p.id, p.root
+                ));
+            }
+            if p.sccache && p.sccache_port == 0 {
+                e.push(format!("pool '{}': sccache needs a sccache_port", p.id));
+            }
             // Slot n's cache server listens on sccache_port + n, so pools own the whole range.
             if p.sccache && p.sccache_port > 0 {
-                let (lo, hi) = (p.sccache_port as u32 + 1, p.sccache_port as u32 + p.count.max(1) as u32);
-                if hi > 65535 { e.push(format!("pool '{}': sccache ports {lo}-{hi} run past 65535", p.id)); }
-                if let Some((oid, olo, ohi)) = ports.iter().find(|(_, a, b)| lo <= *b && *a <= hi) { e.push(format!("pool '{}': sccache ports {lo}-{hi} overlap pool '{oid}' ({olo}-{ohi})", p.id)); }
+                let (lo, hi) = (
+                    p.sccache_port as u32 + 1,
+                    p.sccache_port as u32 + p.count.max(1),
+                );
+                if hi > 65535 {
+                    e.push(format!(
+                        "pool '{}': sccache ports {lo}-{hi} run past 65535",
+                        p.id
+                    ));
+                }
+                if let Some((oid, olo, ohi)) = ports.iter().find(|(_, a, b)| lo <= *b && *a <= hi) {
+                    e.push(format!(
+                        "pool '{}': sccache ports {lo}-{hi} overlap pool '{oid}' ({olo}-{ohi})",
+                        p.id
+                    ));
+                }
                 ports.insert((p.id.clone(), lo, hi));
             }
-            for l in &p.labels { if l.is_empty() || l.contains(',') || l.contains(' ') { e.push(format!("pool '{}': bad label '{l}'", p.id)); } }
-            if !self.repo_enabled(&p.repo) { continue; }
+            for l in &p.labels {
+                if l.is_empty() || l.contains(',') || l.contains(' ') {
+                    e.push(format!("pool '{}': bad label '{l}'", p.id));
+                }
+            }
+            if !self.repo_enabled(&p.repo) {
+                continue;
+            }
             match p.platform {
                 Platform::Windows => win_threads += p.total_threads(),
                 Platform::Wsl => {
-                    let d = match &p.distro { Some(d) => d.clone(), None => { e.push(format!("pool '{}': wsl pools need distro", p.id)); continue } };
-                    if p.user.is_none() { e.push(format!("pool '{}': wsl pools need user", p.id)); }
-                    let x = wsl.entry(d).or_default(); x.0 += p.total_threads(); x.1 += p.total_memory_mb();
+                    let d = match &p.distro {
+                        Some(d) => d.clone(),
+                        None => {
+                            e.push(format!("pool '{}': wsl pools need distro", p.id));
+                            continue;
+                        }
+                    };
+                    if p.user.is_none() {
+                        e.push(format!("pool '{}': wsl pools need user", p.id));
+                    }
+                    let x = wsl.entry(d).or_default();
+                    x.0 += p.total_threads();
+                    x.1 += p.total_memory_mb();
                 }
             }
         }
         if host_logical_cpus > 0 && self.budget.windows_cpu_base + win_threads > host_logical_cpus {
-            e.push(format!("Windows pools need CPUs {}..{} but the host has {host_logical_cpus}", self.budget.windows_cpu_base, self.budget.windows_cpu_base + win_threads));
+            e.push(format!(
+                "Windows pools need CPUs {}..{} but the host has {host_logical_cpus}",
+                self.budget.windows_cpu_base,
+                self.budget.windows_cpu_base + win_threads
+            ));
         }
         let (wt, wm): (u32, u64) = wsl.values().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-        if wt > self.budget.wsl_vm_processors { e.push(format!("WSL pools need {wt} vCPUs; the WSL VM has {}", self.budget.wsl_vm_processors)); }
-        if wm > self.budget.wsl_vm_memory_mb { e.push(format!("WSL pools reserve {wm} MB; the WSL VM has {} MB", self.budget.wsl_vm_memory_mb)); }
+        if wt > self.budget.wsl_vm_processors {
+            e.push(format!(
+                "WSL pools need {wt} vCPUs; the WSL VM has {}",
+                self.budget.wsl_vm_processors
+            ));
+        }
+        if wm > self.budget.wsl_vm_memory_mb {
+            e.push(format!(
+                "WSL pools reserve {wm} MB; the WSL VM has {} MB",
+                self.budget.wsl_vm_memory_mb
+            ));
+        }
         e
     }
 }
@@ -226,18 +386,38 @@ pub fn plan(cfg: &Config) -> Vec<SlotPlan> {
     let mut win = cfg.budget.windows_cpu_base;
     let mut vm = 0u32;
     for p in &cfg.pools {
-        if !p.enabled || !cfg.repo_enabled(&p.repo) { continue; }
+        if !p.enabled || !cfg.repo_enabled(&p.repo) {
+            continue;
+        }
         for n in 1..=p.count {
-            let base = match p.platform { Platform::Windows => &mut win, Platform::Wsl => &mut vm };
+            let base = match p.platform {
+                Platform::Windows => &mut win,
+                Platform::Wsl => &mut vm,
+            };
             let cpus: Vec<u32> = (*base..*base + p.threads_per_runner).collect();
             *base += p.threads_per_runner;
-            out.push(SlotPlan { pool: p.id.clone(), n, name: p.runner_name(&cfg.host.name, n), cpus, memory_mb: p.memory_mb_per_runner });
+            out.push(SlotPlan {
+                pool: p.id.clone(),
+                n,
+                name: p.runner_name(&cfg.host.name, n),
+                cpus,
+                memory_mb: p.memory_mb_per_runner,
+            });
         }
     }
     out
 }
 
 pub fn cpu_list(c: &[u32]) -> String {
-    match (c.first(), c.last()) { (Some(a), Some(b)) if (b - a) as usize + 1 == c.len() => format!("{a}-{b}"), _ => c.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",") }
+    match (c.first(), c.last()) {
+        (Some(a), Some(b)) if (b - a) as usize + 1 == c.len() => format!("{a}-{b}"),
+        _ => c
+            .iter()
+            .map(|x| x.to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+    }
 }
-pub fn affinity_mask(c: &[u32]) -> u64 { c.iter().fold(0u64, |m, x| m | (1u64 << x)) }
+pub fn affinity_mask(c: &[u32]) -> u64 {
+    c.iter().fold(0u64, |m, x| m | (1u64 << x))
+}
