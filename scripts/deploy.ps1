@@ -1,0 +1,17 @@
+# Build AutoRunners and (re)install the service + CLI for this user. Running slots are restarted
+# (idle ones just re-register; a running job would be killed and auto re-run, so pause first if busy).
+param([int]$Jobs = 8, [switch]$NoBuild)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot -Parent
+$dst = Join-Path $env:LOCALAPPDATA 'Programs\AutoRunners'
+Set-Location $root
+if (-not $NoBuild) { cargo build --release -j $Jobs; if ($LASTEXITCODE) { throw "build failed" } }
+New-Item -ItemType Directory $dst -Force | Out-Null
+$p = Get-Process autorunnersd -ErrorAction SilentlyContinue
+if ($p) { $p | Stop-Process -Force; $p | % { $_.WaitForExit(15000) | Out-Null } }
+Start-Sleep 2
+Copy-Item target\release\autorunnersd.exe, target\release\autorunners.exe $dst -Force
+if (Test-Path target\release\autorunners-gui.exe) { Copy-Item target\release\autorunners-gui.exe $dst -Force }
+# Start detached from this shell (WMI), so closing the terminal never takes the service down.
+$r = Invoke-CimMethod Win32_Process -MethodName Create -Arguments @{ CommandLine = "`"$dst\autorunnersd.exe`""; CurrentDirectory = $dst }
+"autorunnersd started: pid $($r.ProcessId)"

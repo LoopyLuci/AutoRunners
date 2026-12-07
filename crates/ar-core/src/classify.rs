@@ -1,0 +1,125 @@
+//! Decides whether a failed job failed because of the runner/infrastructure (safe to re-run automatically)
+//! or because of the code (a real test/build failure, which is never re-run).
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "kind", content = "reason", rename_all = "snake_case")]
+pub enum Verdict {
+    /// Runner lost, killed, mis-configured, out of disk/memory: re-run.
+    Infra(String),
+    /// A step in the workflow itself failed: never re-run.
+    Real(String),
+    /// Somebody cancelled the run: leave it alone.
+    Cancelled,
+    Success,
+}
+impl Verdict { pub fn is_infra(&self) -> bool { matches!(self, Verdict::Infra(_)) } }
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct StepInfo { pub name: String, pub conclusion: Option<String> }
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct JobFacts {
+    pub conclusion: Option<String>,
+    pub steps: Vec<StepInfo>,
+    /// Check-run annotations (where GitHub reports "lost communication" and shutdown signals).
+    pub annotations: Vec<String>,
+    /// The job log (may be empty when GitHub has no log, e.g. runner lost before upload).
+    pub log: String,
+    /// AutoRunners itself stopped this job (sleep, pause, shutdown) while it was running.
+    pub killed_by_supervisor: bool,
+}
+
+/// (pattern, reason). Lower-cased substring match against annotations + log.
+pub const INFRA_PATTERNS: &[(&str, &str)] = &[
+    ("autorunners-simulated-infra-failure", "simulated infrastructure failure (AutoRunners self-test)"),
+    ("lost communication with the server", "runner lost communication with GitHub"),
+    ("the runner has received a shutdown signal", "runner was shut down mid-job"),
+    ("the operation was canceled because the runner", "runner went away"),
+    ("runner connect error", "runner could not connect"),
+    ("could not execute process `sccache", "compiler cache wrapper not runnable"),
+    ("could not execute process `\"sccache", "compiler cache wrapper not runnable"),
+    ("sccache: error: failed to", "compiler cache server error"),
+    ("couldn't determine current working directory", "runner work directory vanished"),
+    ("/bin/bash: c:", "Windows job ran the wrong bash (WSL bash instead of Git Bash)"),
+    ("no space left on device", "disk full"),
+    ("could not get lock /var/lib/apt", "apt lock held by another runner slot"),
+    ("could not get lock /var/lib/dpkg", "dpkg lock held by another runner slot"),
+    ("there is not enough space on the disk", "disk full"),
+    ("(signal: 9, sigkill: kill)", "process killed (out of memory)"),
+    ("killed signal terminated program", "compiler killed (out of memory)"),
+    ("failed to download action", "could not download an action (network)"),
+    ("unable to resolve action", "could not resolve an action (network)"),
+    ("could not resolve host: github.com", "network down"),
+    ("error: could not create temp dir", "temp directory not writable"),
+    ("access to the path", "file locked or not writable on the runner"),
+];
+
+pub fn classify(f: &JobFacts) -> Verdict {
+    match f.conclusion.as_deref() {
+        Some("success") | Some("skipped") | Some("neutral") => return Verdict::Success,
+        _ => {}
+    }
+    if f.killed_by_supervisor { return Verdict::Infra("stopped by AutoRunners while running (sleep, pause or shutdown)".into()); }
+    let hay = format!("{}\n{}", f.annotations.join("\n"), f.log).to_lowercase();
+    for (p, why) in INFRA_PATTERNS { if hay.contains(p) { return Verdict::Infra((*why).into()); } }
+    let failed: Vec<&StepInfo> = f.steps.iter().filter(|s| s.conclusion.as_deref() == Some("failure")).collect();
+    if f.conclusion.as_deref() == Some("cancelled") {
+        return if failed.is_empty() { Verdict::Cancelled } else { Verdict::Real(format!("step '{}' failed", failed[0].name)) };
+    }
+    // A job that never got past "Set up job" failed in the runner, not in the code.
+    let ran_user_step = f.steps.iter().any(|s| s.name != "Set up job" && s.conclusion.is_some() && s.conclusion.as_deref() != Some("skipped"));
+    if f.steps.is_empty() || (!ran_user_step && f.steps.iter().any(|s| s.name == "Set up job" && s.conclusion.as_deref() == Some("failure"))) {
+        return Verdict::Infra("job failed before any workflow step ran (runner setup)".into());
+    }
+    match failed.first() {
+        Some(s) => Verdict::Real(format!("step '{}' failed", s.name)),
+        None => Verdict::Real("job failed".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn step(n: &str, c: &str) -> StepInfo { StepInfo { name: n.into(), conclusion: Some(c.into()) } }
+    fn job(c: &str, log: &str, steps: Vec<StepInfo>) -> JobFacts { JobFacts { conclusion: Some(c.into()), steps, log: log.into(), ..Default::default() } }
+
+    #[test] fn apt_lock_race_is_infra() {
+        let j = job("failure", "E: Could not get lock /var/lib/apt/lists/lock. It is held by process 3089 (apt-get)", vec![step("Set up job","success"), step("Run sudo apt-get update","failure")]);
+        assert!(classify(&j).is_infra());
+    }
+    #[test] fn tonight_sccache_failure_is_infra() {
+        let j = job("failure", "error: could not execute process `sccache /home/gh-runner/.rustup/.../rustc -vV` (never executed)", vec![step("Set up job","success"), step("Run cargo check","failure")]);
+        assert!(classify(&j).is_infra());
+    }
+    #[test] fn tonight_wrong_bash_is_infra() {
+        let j = job("failure", "/bin/bash: C:ciwinrunner-1_work_temp6f1.sh: No such file or directory", vec![step("Set up job","success"), step("Run actions-rust-lang/setup-rust-toolchain@v1","failure")]);
+        assert_eq!(classify(&j), Verdict::Infra("Windows job ran the wrong bash (WSL bash instead of Git Bash)".into()));
+    }
+    #[test] fn cwd_vanished_is_infra() {
+        assert!(classify(&job("failure", "sccache: Couldn't determine current working directory", vec![step("x","failure")])).is_infra());
+    }
+    #[test] fn runner_lost_annotation_is_infra() {
+        let mut j = job("failure", "", vec![]);
+        j.annotations = vec!["The self-hosted runner: ar-shivati-td-linux-1 lost communication with the server.".into()];
+        assert!(classify(&j).is_infra());
+    }
+    #[test] fn killed_by_us_is_infra_even_if_cancelled() {
+        let mut j = job("cancelled", "", vec![step("Run tests","cancelled")]);
+        j.killed_by_supervisor = true;
+        assert!(classify(&j).is_infra());
+    }
+    #[test] fn real_test_failure_is_not_retried() {
+        let j = job("failure", "test result: FAILED. 41 passed; 1 failed\nerror: test failed, to rerun pass `-p transferd-core --lib`", vec![step("Set up job","success"), step("Run cargo test --workspace","failure")]);
+        assert_eq!(classify(&j), Verdict::Real("step 'Run cargo test --workspace' failed".into()));
+    }
+    #[test] fn compile_error_is_not_retried() {
+        let j = job("failure", "error[E0308]: mismatched types", vec![step("Set up job","success"), step("Run cargo build","failure")]);
+        assert!(!classify(&j).is_infra());
+    }
+    #[test] fn user_cancel_left_alone() { assert_eq!(classify(&job("cancelled", "", vec![step("Set up job","success")])), Verdict::Cancelled); }
+    #[test] fn setup_failure_is_infra() { assert!(classify(&job("failure", "", vec![step("Set up job","failure")])).is_infra()); }
+    #[test] fn no_steps_is_infra() { assert!(classify(&job("failure", "", vec![])).is_infra()); }
+    #[test] fn success() { assert_eq!(classify(&job("success", "", vec![])), Verdict::Success); }
+    #[test] fn oom_is_infra() { assert!(classify(&job("failure", "error: could not compile `gtk` (lib)\nCaused by: process didn't exit successfully: (signal: 9, SIGKILL: kill)", vec![step("Run cargo test","failure")])).is_infra()); }
+}

@@ -1,0 +1,91 @@
+//! Telemetry sampler: host CPU/RAM, per-slot CPU (threads-worth) and memory, WSL VM, sccache hit rates.
+use crate::daemon::D;
+use ar_core::config::Platform;
+use ar_core::model::{SccacheStats, SlotState, Telemetry};
+use chrono::Utc;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+pub async fn run(d: D) {
+    let mut sys = sysinfo::System::new();
+    let mut wsl_prev: BTreeMap<String, (u64, Instant)> = BTreeMap::new();
+    let mut tick: u64 = 0;
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        tick += 1;
+        sys.refresh_cpu_usage(); sys.refresh_memory();
+        let cfg = d.cfg.read().clone();
+        let mut t = Telemetry { at: Some(Utc::now()), host_cpu_percent: sys.global_cpu_usage() as f64, host_threads: d.host_cpus, host_mem_used_mb: sys.used_memory() as f64 / 1048576.0, host_mem_total_mb: sys.total_memory() as f64 / 1048576.0, thread_budget: cfg.budget.max_threads, memory_budget_mb: cfg.budget.max_memory_mb, ..Default::default() };
+        let old = d.telemetry.read().clone();
+        t.wsl_vm_cpus = old.wsl_vm_cpus; t.wsl_vm_mem_total_mb = old.wsl_vm_mem_total_mb; t.wsl_vm_mem_avail_mb = old.wsl_vm_mem_avail_mb;
+        let slots: Vec<_> = d.slots.read().values().cloned().collect();
+        // Windows slots: job object accounting.
+        #[cfg(windows)]
+        {
+            let need_pids = slots.iter().any(|s| s.job.lock().is_some());
+            if need_pids { sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true); }
+            for s in &slots {
+                let job = s.job.lock().clone();
+                if let Some(j) = job {
+                    let (cpu, _) = j.accounting();
+                    let mut p = s.cpu_prev.lock();
+                    let dt = p.1.elapsed().as_secs_f64();
+                    let threads = if p.0 > 0 && dt > 0.0 { ((cpu - p.0) as f64 / 1e7) / dt } else { 0.0 };
+                    *p = (cpu, Instant::now());
+                    let mem: u64 = j.pids().iter().filter_map(|pid| sys.process(sysinfo::Pid::from_u32(*pid)).map(|x| x.memory())).sum();
+                    let (aff, jm, fl) = j.limits(); let cpus: Vec<u32> = (0..64).filter(|b| aff & (1u64 << b) != 0).collect();
+                    let mut st = s.status.write(); st.cpu_percent = threads.max(0.0) * 100.0; st.memory_mb = mem as f64 / 1048576.0;
+                    st.enforced = Some(format!("Windows job object: affinity mask 0x{aff:x} = CPUs {} ({} threads), job memory limit {} MB, flags 0x{fl:x}, {} processes", ar_core::config::cpu_list(&cpus), cpus.len(), jm / 1048576, j.pids().len()));
+                } else if s.ctx.read().pool.platform == Platform::Windows { let mut st = s.status.write(); st.cpu_percent = 0.0; st.memory_mb = 0.0; st.enforced = None; }
+            }
+        }
+        // WSL slots: cgroup counters, one wsl.exe call per distro every 4 s.
+        if tick % 2 == 0 {
+            let mut by_distro: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for s in &slots { let c = s.ctx.read(); if c.pool.platform == Platform::Wsl { by_distro.entry(c.distro().to_string()).or_default().push(c.unit()); } }
+            for (distro, units) in by_distro {
+                let mut args = vec!["/opt/autorunners/slot.sh", "stats"]; for u in &units { args.push(u); }
+                if let Ok((_, o)) = crate::backend::wsl(&distro, "root", &args, None, 20).await {
+                    for l in o.lines() {
+                        let f: Vec<&str> = l.split_whitespace().collect();
+                        if f.first() == Some(&"vm") && f.len() >= 4 { t.wsl_vm_cpus = f[1].parse().unwrap_or(0); t.wsl_vm_mem_total_mb = f[2].parse::<f64>().unwrap_or(0.0) / 1024.0; t.wsl_vm_mem_avail_mb = f[3].parse::<f64>().unwrap_or(0.0) / 1024.0; continue; }
+                        if f.len() < 4 { continue; }
+                        let (u, mem, cpu) = (f[0].to_string(), f[1].parse::<u64>().unwrap_or(0), f[2].parse::<u64>().unwrap_or(0));
+                        let threads = match wsl_prev.get(&u) { Some((pc, pt)) if cpu >= *pc => ((cpu - pc) as f64 / 1e6) / pt.elapsed().as_secs_f64(), _ => 0.0 };
+                        wsl_prev.insert(u.clone(), (cpu, Instant::now()));
+                        if let Some(s) = slots.iter().find(|s| s.ctx.read().unit() == u) { let mut st = s.status.write(); st.cpu_percent = threads * 100.0; st.memory_mb = mem as f64 / 1048576.0;
+                            st.enforced = if f[3] == "1" && f.len() >= 7 { Some(format!("cgroup {u}.scope: memory.max {} MB, CPU affinity (taskset) {} , {} processes", f[4].parse::<u64>().map(|x| (x / 1048576).to_string()).unwrap_or(f[4].to_string()), f[5], f[6])) } else { None }; }
+                    }
+                }
+            }
+        }
+        // sccache hit rates every 30 s, only from servers that are running inside a slot (never starts one).
+        if tick % 15 == 1 {
+            let mut agg: BTreeMap<String, SccacheStats> = BTreeMap::new();
+            for s in &slots {
+                let st = s.status.read().clone();
+                if !matches!(st.state, SlotState::Idle | SlotState::Busy) { continue; }
+                let c = s.ctx.read().clone(); if !c.pool.sccache { continue; }
+                let json = match c.pool.platform {
+                    Platform::Wsl => crate::backend::wsl(c.distro(), "root", &["/opt/autorunners/slot.sh", "sccache-stats", c.user(), c.env().get("SCCACHE_DIR").unwrap(), &c.sccache_port().to_string()], None, 20).await.ok().map(|x| x.1),
+                    Platform::Windows => { let env = c.env(); let mut cmd = tokio::process::Command::new(env.get("RUSTC_WRAPPER").unwrap()); cmd.args(["--show-stats", "--stats-format", "json"]).envs(&env).current_dir(env.get("SCCACHE_DIR").unwrap()); crate::github::hidden(&mut cmd); tokio::time::timeout(Duration::from_secs(15), cmd.output()).await.ok().and_then(|o| o.ok()).map(|o| String::from_utf8_lossy(&o.stdout).to_string()) }
+                };
+                if let Some(v) = json.and_then(|j| serde_json::from_str::<serde_json::Value>(j.trim()).ok()) {
+                    let sum = |x: &serde_json::Value| -> u64 { x["counts"].as_object().map(|m| m.values().filter_map(|v| v.as_u64()).sum()).unwrap_or(0) };
+                    let stats = &v["stats"];
+                    let hits = sum(&stats["cache_hits"]); let misses = sum(&stats["cache_misses"]);
+                    let e = agg.entry(c.pool.id.clone()).or_insert_with(|| SccacheStats { pool: c.pool.id.clone(), ..Default::default() });
+                    e.requests += stats["compile_requests"].as_u64().unwrap_or(0); e.hits += hits; e.misses += misses;
+                    e.cache_size_mb += v["cache_size"].as_f64().unwrap_or(0.0) / 1048576.0;
+                }
+            }
+            for e in agg.values_mut() { e.hit_rate = if e.hits + e.misses > 0 { e.hits as f64 / (e.hits + e.misses) as f64 } else { 0.0 }; }
+            let mut cur = d.sccache.write(); for (k, v) in agg { cur.insert(k, v); }
+        }
+        t.sccache = d.sccache.read().values().cloned().collect();
+        for s in &slots { let st = s.status.read(); if !matches!(st.state, SlotState::Stopped | SlotState::Paused | SlotState::Quarantined | SlotState::Suspended) { t.threads_allocated += st.threads; } t.runner_cpu_threads += st.cpu_percent / 100.0; t.runner_mem_mb += st.memory_mb; }
+        *d.telemetry.write() = t.clone();
+        let _ = d.tele_tx.send(t);
+        // Clock-jump watchdog lives in power.rs.
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "ar-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "autorunners: command-line client (every operation, JSON output), MCP stdio server and Agent Client Protocol agent"
+
+[[bin]]
+name = "autorunners"
+path = "src/main.rs"
+
+[dependencies]
+ar-core = { path = "../ar-core" }
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+rmcp = { version = "3.12", features = ["transport-io"] }
+agent-client-protocol = { version = "5.6", features = ["stdio"] }
