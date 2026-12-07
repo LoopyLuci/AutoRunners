@@ -26,11 +26,11 @@ $api = Invoke-RestMethod "$base/openapi.json"
 Check 'rest: openapi.json' ($api.openapi -eq '3.1.0') "$(@($api.paths.PSObject.Properties).Count) paths"
 $e = Invoke-RestMethod "$base/api/v1/events?kind=power&limit=3" -Headers $H
 Check 'rest: GET events?kind=power' ($e.ok -and @($e.result).Count -ge 1) "$(@($e.result).Count) events; last: $(@($e.result)[-1].message)"
-$r = Invoke-RestMethod "$base/api/v1/ops" -Method Post -Headers $H -ContentType 'application/json' -Body '{"op":"config_validate","params":{}}'
-Check 'rest: POST /api/v1/ops config_validate' ($r.ok) (($r.result | ConvertTo-Json -Compress -Depth 3) -replace '(.{0,140}).*','$1')
+$r = Invoke-RestMethod "$base/api/v1/ops" -Method Post -Headers $H -ContentType 'application/json' -Body '{"op":"jobs","params":{"limit":3}}'
+Check 'rest: POST /api/v1/ops {op:jobs}' ($r.ok -and @($r.result).Count -ge 1) "$(@($r.result).Count) jobs; last: $(@($r.result)[-1].name) $(@($r.result)[-1].result)"
 try { $r = Invoke-RestMethod "$base/api/v1/stop" -Method Post -Headers $H -ContentType 'application/json' -Body '{}'; Check 'rest: destructive stop without confirm refused' (-not $r.ok) $r.error } catch { Check 'rest: destructive stop without confirm refused' $true "HTTP $($_.Exception.Response.StatusCode.value__) $($_.ErrorDetails.Message)" }
-$sse = & curl.exe -s -N --max-time 7 -H "Authorization: Bearer $tok" "$base/api/v1/stream" 2>&1 | Out-String
+$sse = & curl.exe -s -N --max-time 9 -H "Authorization: Bearer $tok" "$base/api/v1/stream" 2>&1 | Out-String
 $n = ([regex]::Matches($sse, '(?m)^event: telemetry')).Count
-Check 'rest: SSE /api/v1/stream' ($n -ge 2) "$n telemetry events in 7 s"
+Check 'rest: SSE /api/v1/stream' ($n -ge 3) "$n telemetry events in 9 s"
 "== CLI + REST: $script:pass/$script:total passed"
 if ($script:pass -ne $script:total) { exit 1 }

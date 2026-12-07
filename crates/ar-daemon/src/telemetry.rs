@@ -10,6 +10,7 @@ pub async fn run(d: D) {
     let mut sys = sysinfo::System::new();
     let mut wsl_prev: BTreeMap<String, (u64, Instant)> = BTreeMap::new();
     let mut tick: u64 = 0;
+    tokio::spawn(sccache_loop(d.clone()));
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
         tick += 1;
@@ -59,8 +60,21 @@ pub async fn run(d: D) {
                 }
             }
         }
+        t.sccache = d.sccache.read().values().cloned().collect();
+        for s in &slots { let st = s.status.read(); if !matches!(st.state, SlotState::Stopped | SlotState::Paused | SlotState::Quarantined | SlotState::Suspended) { t.threads_allocated += st.threads; } t.runner_cpu_threads += st.cpu_percent / 100.0; t.runner_mem_mb += st.memory_mb; }
+        *d.telemetry.write() = t.clone();
+        let _ = d.tele_tx.send(t);
+        // Clock-jump watchdog lives in power.rs.
+    }
+}
+
+/// sccache hit rates every 30 s, in their own task: each probe is a wsl.exe / process call (up to 20 s), and running them
+/// inside the 2 s sampler delayed the telemetry stream.
+async fn sccache_loop(d: D) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let slots: Vec<_> = d.slots.read().values().cloned().collect();
         // sccache hit rates every 30 s, only from servers that are running inside a slot (never starts one).
-        if tick % 15 == 1 {
             let mut agg: BTreeMap<String, SccacheStats> = BTreeMap::new();
             for s in &slots {
                 let st = s.status.read().clone();
@@ -81,11 +95,6 @@ pub async fn run(d: D) {
             }
             for e in agg.values_mut() { e.hit_rate = if e.hits + e.misses > 0 { e.hits as f64 / (e.hits + e.misses) as f64 } else { 0.0 }; }
             let mut cur = d.sccache.write(); for (k, v) in agg { cur.insert(k, v); }
-        }
-        t.sccache = d.sccache.read().values().cloned().collect();
-        for s in &slots { let st = s.status.read(); if !matches!(st.state, SlotState::Stopped | SlotState::Paused | SlotState::Quarantined | SlotState::Suspended) { t.threads_allocated += st.threads; } t.runner_cpu_threads += st.cpu_percent / 100.0; t.runner_mem_mb += st.memory_mb; }
-        *d.telemetry.write() = t.clone();
-        let _ = d.tele_tx.send(t);
-        // Clock-jump watchdog lives in power.rs.
+    
     }
 }

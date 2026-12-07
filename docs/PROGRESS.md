@@ -132,3 +132,18 @@ Sleep/wake:
 - Infra vs real failure: [recovery-test] run 47844416957 (aa1ba67): infra-sim (146716271627) and real-fail (146716271169) failed.
   The daemon's 60 s scan re-ran only infra-sim at 09:39:53 ("single job re-run (real failures in this run are left alone)";
   attempt 2 of max 3) -> 146716864990 success. real-fail was not re-run.
+
+## 2026-12-07 11:12 ET - Step 5: interface client tests (all passed)
+- Real SDK clients against the running service (daemon built 09:47 ET, pid 78272): CLI+REST 13/13, MCP stdio+HTTP
+  15/15, A2A 7/7, Agent Communication Protocol (acp-sdk) 8/8, Agent Client Protocol (example client) 4/4 — 47/47.
+  Suite: tests/clients/run_all.ps1 (C:\ar\pytest-venv: a2a-sdk 1.4, acp-sdk 1.0.3, mcp 2.3;
+  C:\ar\acpclient-venv: agent-client-protocol). Every destructive op without confirm/--yes is refused on every surface.
+- Fixes made while landing Step 5: agents.rs ACP create now parses the raw request body (acp-sdk posts JSON without an
+  application/json content-type, so the Json extractor never matched); telemetry.rs sccache stats probes moved out of
+  the 2 s sampler into their own 30 s task (each probe is a wsl.exe/process call up to 20 s and was delaying the
+  telemetry SSE stream); test assertions aligned to the real enums/events (acp status, run.completed, stop refusal).
+- cargo test --workspace: 25/25 ar-core tests pass, 0 in ar-cli/ar-daemon.
+- Runner registrations after the 09:47 ET redeploy: win-1 380, win-2 381, linux-3 382, linux-1 383, linux-2 384 —
+  all online, idle, probe labels. __pycache__ is now gitignored.
+- Cosmetic: the Python MCP-HTTP and A2A test clients print an asyncio ConnectionResetError at teardown (the service
+  closes the session socket); every check still passes.

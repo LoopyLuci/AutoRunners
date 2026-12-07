@@ -235,8 +235,9 @@ fn acp_events_for(run: &Value) -> Vec<Value> {
     ev
 }
 
-async fn acp_create(State(d): State<D>, body: Option<Json<Value>>) -> Response {
-    let Some(Json(b)) = body else { return acp_error(StatusCode::BAD_REQUEST, "invalid_input", "JSON body required") };
+async fn acp_create(State(d): State<D>, body: axum::body::Bytes) -> Response {
+    // acp-sdk posts the run as raw JSON without an application/json content-type, so parse the bytes directly.
+    let b: Value = match serde_json::from_slice(&body) { Ok(v @ Value::Object(_)) => v, _ => return acp_error(StatusCode::BAD_REQUEST, "invalid_input", "JSON object body required") };
     if b["agent_name"].as_str() != Some(ACP_AGENT) { return acp_error(StatusCode::NOT_FOUND, "not_found", format!("agent {} not found", b["agent_name"])); }
     let Some(input) = b["input"].as_array().cloned() else { return acp_error(StatusCode::BAD_REQUEST, "invalid_input", "input must be a list of messages") };
     let session = b.get("session_id").cloned().filter(|v| !v.is_null()).or_else(|| b["session"]["id"].as_str().map(|s| json!(s))).unwrap_or_else(|| json!(uid()));
