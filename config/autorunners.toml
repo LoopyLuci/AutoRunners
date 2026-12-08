@@ -1,4 +1,4 @@
-# AutoRunners configuration. Edited by the AutoRunners app (Settings / Pools / Repos); hand edits are validated on load.
+# AutoRunners configuration. Edited by the AutoRunners app; hand edits are validated on load.
 # Thread split rationale and measurements: docs/THREADS.md
 
 [host]
@@ -7,14 +7,9 @@ runner_version = "2.338.2"
 gh = "gh"
 
 [budget]
-# HARD CAP: threads across every AutoRunners runner (G-Bo: "use up to 20 threads").
 max_threads = 20
-# Sum of per-runner memory limits. Host has 64 GB; this leaves well over half for the desktop.
 max_memory_mb = 24576
-# Windows runners are pinned to host logical CPUs 12..(12 + Windows threads - 1).
 windows_cpu_base = 12
-# The shared WSL2 VM (%USERPROFILE%\.wslconfig: processors=12, memory=8GB). It also hosts the SmartMoneyNinja
-# runner, which AutoRunners does not manage. Changing .wslconfig restarts every WSL distro, so AutoRunners never does it.
 wsl_vm_processors = 12
 wsl_vm_memory_mb = 8192
 
@@ -39,19 +34,25 @@ acp_comm = true
 [[repo]]
 slug = "LoopyLuci/TransferDaemon"
 enabled = true
+forge = "github"
 
 [[repo]]
-# WearableAI's workflows only use GitHub-hosted runners (ubuntu-latest / windows-latest) today, so a pool here
-# would never get a job. Add one from the app once a workflow asks for [self-hosted, ...].
 slug = "LoopyLuci/WearableAI"
 enabled = true
+forge = "github"
+
+[[repo]]
+slug = "LoopyLuci/SmartMoneyNinja"
+enabled = true
+forge = "github"
 
 [[pool]]
 id = "td-linux"
 repo = "LoopyLuci/TransferDaemon"
 platform = "wsl"
+enabled = true
 mode = "live"
-count = 3
+count = 2
 threads_per_runner = 4
 memory_mb_per_runner = 2560
 labels = ["wsl"]
@@ -62,12 +63,15 @@ sccache = true
 sccache_cache_gb = 20
 sccache_port = 4230
 
+[pool.env]
+
 [[pool]]
 id = "td-win"
 repo = "LoopyLuci/TransferDaemon"
 platform = "windows"
+enabled = true
 mode = "live"
-count = 2
+count = 1
 threads_per_runner = 4
 memory_mb_per_runner = 8192
 labels = ["msvc"]
@@ -75,3 +79,45 @@ root = 'C:\ar\td-win'
 sccache = true
 sccache_cache_gb = 20
 sccache_port = 4250
+
+[pool.env]
+
+[[pool]]
+id = "smn-linux"
+repo = "LoopyLuci/SmartMoneyNinja"
+platform = "wsl"
+enabled = true
+mode = "live"
+count = 1
+threads_per_runner = 4
+memory_mb_per_runner = 2560
+labels = ["wsl"]
+root = "/home/gh-runner/ar/smn-linux"
+distro = "td-ci"
+user = "gh-runner"
+sccache = false
+sccache_cache_gb = 20
+sccache_port = 0
+
+[pool.env]
+CODEQL_RAM = "2048"
+CODEQL_THREADS = "4"
+
+[[pool]]
+id = "smn-win"
+repo = "LoopyLuci/SmartMoneyNinja"
+platform = "windows"
+enabled = true
+mode = "live"
+count = 1
+threads_per_runner = 4
+memory_mb_per_runner = 8192
+labels = ["msvc"]
+root = 'C:\ar\smn-win'
+sccache = false
+sccache_cache_gb = 20
+sccache_port = 0
+
+[pool.env]
+PATH = 'C:\Program Files\Git\bin;C:\Program Files\Git\usr\bin;X:\Dev\python312\Scripts;X:\Dev\python312;C:\VulkanSDK\1.4.357.0\Bin;C:\Program Files\Microsoft\jdk-17.0.19.10-hotspot\bin;C:\Program Files\Python311\Scripts\;C:\Program Files\Python311\;C:\Program Files\Eclipse Adoptium\jdk-11.0.28.6-hotspot\bin;C:\Program Files\Eclipse Adoptium\jdk-8.0.472.8-hotspot\bin;C:\Program Files\Common Files\Oracle\Java\javapath;C:\Program Files (x86)\Common Files\Oracle\Java\java8path;C:\Program Files (x86)\Common Files\Oracle\Java\javapath;C:\Program Files (x86)\NVIDIA Corporation\PhysX\Common;C:\Windows\system32;C:\Windows;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0\;C:\Windows\System32\OpenSSH\;C:\Program Files\Git\cmd;C:\Program Files\dotnet\;C:\ProgramData\chocolatey\bin;C:\Users\limpi\AppData\Local\nvm;C:\nvm4w\nodejs;D:\Toolz\Android Tools\platform-tools;C:\Program Files\Microsoft SQL Server\170\Tools\Binn\;C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\170\Tools\Binn\;Z:\LLVM\bin;C:\Program Files\Arduino CLI\;C:\Program Files\Go\bin;C:\ProgramData\chocolatey\lib\maven\apache-maven-3.9.12\bin;C:\Program Files\GitHub CLI\;C:\Program Files\Tailscale\;C:\Program Files\Warp\bin;;C:\Strawberry\c\bin;C:\Strawberry\perl\site\bin;C:\Strawberry\perl\bin;C:\Program Files\Git LFS;E:\Docker\resources\bin;C:\Program Files\PowerShell\7;C:\Program Files (x86)\Windows Kits\10\Windows Performance Toolkit\;C:\Program Files\PowerToys\DSCModules\;C:\Program Files\PowerToys\bin\;C:\Program Files\PowerShell\7\;C:\Program Files\CryptoMiner\bin'
+PIP_CACHE_DIR = 'X:\Dev\cache\pip'
