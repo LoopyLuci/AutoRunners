@@ -456,4 +456,372 @@ mod tests {
             std::panic::resume_unwind(e);
         }
     }
+
+    // ---- full job cycle against a real server -------------------------------------------------
+
+    struct Site {
+        bin: String,
+        url: String,
+        _dir: tempfile::TempDir,
+        cred_file: std::path::PathBuf,
+        user: String,
+        password: String,
+        server: Option<std::process::Child>,
+        rt: tokio::runtime::Runtime,
+        http: reqwest::Client,
+    }
+
+    impl Drop for Site {
+        fn drop(&mut self) {
+            if let Some(mut s) = self.server.take() {
+                let _ = s.kill();
+                let _ = s.wait();
+            }
+        }
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    /// Stop one process we started (and its children) by PID.
+    fn kill_tree(child: &mut std::process::Child) {
+        if cfg!(windows) {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &child.id().to_string()])
+                .output();
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    impl Site {
+        /// A throw-away DevPlat: an administrator (random password, never printed), the pool `farm`, CI on,
+        /// the server listening on loopback, and a repository `ciadmin/ci`.
+        fn start(bin: &str) -> Site {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            let data_s = data.to_str().unwrap().to_string();
+            let password = format!("Aa1-{}", uuid::Uuid::new_v4().simple());
+            let user = "ciadmin".to_string();
+            let made = std::process::Command::new(bin)
+                .args([
+                    "admin",
+                    "create-user",
+                    "--data",
+                    &data_s,
+                    "--name",
+                    &user,
+                    "--admin",
+                ])
+                .env("DEVPLAT_PASSWORD", &password)
+                .output()
+                .unwrap();
+            assert!(
+                made.status.success(),
+                "create-user: {}",
+                String::from_utf8_lossy(&made.stderr)
+            );
+            let made = std::process::Command::new(bin)
+                .args([
+                    "admin",
+                    "pool",
+                    "--data",
+                    &data_s,
+                    "create",
+                    "farm",
+                    "--labels",
+                    "linux,windows",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                made.status.success(),
+                "{}",
+                String::from_utf8_lossy(&made.stderr)
+            );
+            let credential = String::from_utf8_lossy(&made.stdout)
+                .lines()
+                .last()
+                .unwrap()
+                .trim()
+                .to_string();
+            assert!(credential.starts_with("dpp_"));
+            let cred_file = dir.path().join("farm.cred");
+            std::fs::write(&cred_file, &credential).unwrap();
+            let (p1, p2) = (free_port(), free_port());
+            let server = std::process::Command::new(bin)
+                .args([
+                    "serve",
+                    "--data",
+                    &data_s,
+                    "--listen",
+                    &format!("127.0.0.1:{p1}"),
+                    "--pages-listen",
+                    &format!("127.0.0.1:{p2}"),
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut site = Site {
+                bin: bin.to_string(),
+                url: format!("http://127.0.0.1:{p1}"),
+                _dir: dir,
+                cred_file,
+                user,
+                password,
+                server: Some(server),
+                rt: tokio::runtime::Runtime::new().unwrap(),
+                http: reqwest::Client::new(),
+            };
+            let forge = site.forge();
+            let mut up = false;
+            for _ in 0..60 {
+                if site.rt.block_on(forge.pool_jobs(0)).is_ok() {
+                    up = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            assert!(up, "the server never answered");
+            // sign in for the session cookie the admin API wants
+            let login = site
+                .rt
+                .block_on(
+                    site.http
+                        .post(format!("{}/api/v1/auth/login", site.url))
+                        .json(&json!({"name": site.user, "password": site.password}))
+                        .send(),
+                )
+                .unwrap();
+            assert!(login.status().is_success(), "login: {}", login.status());
+            let cookie = login
+                .headers()
+                .get_all(reqwest::header::SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .filter_map(|v| v.split(';').next())
+                .collect::<Vec<_>>()
+                .join("; ");
+            site.http = reqwest::Client::builder()
+                .default_headers({
+                    let mut h = reqwest::header::HeaderMap::new();
+                    h.insert(reqwest::header::COOKIE, cookie.parse().unwrap());
+                    // DevPlat's guard against cross-site requests from a browser session
+                    h.insert("x-devplat", "1".parse().unwrap());
+                    h
+                })
+                .build()
+                .unwrap();
+            let url = site.url.clone();
+            site.api(
+                "PUT",
+                "/api/v1/admin/settings",
+                json!({"ci_enabled": true, "base_url": url}),
+            );
+            site.api(
+                "POST",
+                "/api/v1/repos",
+                json!({"name": "ci", "visibility": "private"}),
+            );
+            site
+        }
+
+        fn forge(&self) -> DevplatForge {
+            DevplatForge::new(&self.url, "farm", self.cred_file.to_str().unwrap())
+        }
+
+        fn api(&self, method: &str, path: &str, body: Value) -> Value {
+            let r = self.rt.block_on(async {
+                self.http
+                    .request(method.parse().unwrap(), format!("{}{path}", self.url))
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+            });
+            let status = r.status();
+            let v: Value = self.rt.block_on(r.json()).unwrap_or(Value::Null);
+            assert!(status.is_success(), "{method} {path}: {status} {v}");
+            v
+        }
+
+        /// Push a pipeline (one commit with `.devplat/ci.yml`) to `ciadmin/ci` over HTTP.
+        fn push_pipeline(&self, yml: &str, n: u32) {
+            let work = self._dir.path().join(format!("work{n}"));
+            std::fs::create_dir_all(work.join(".devplat")).unwrap();
+            std::fs::write(work.join(".devplat/ci.yml"), yml).unwrap();
+            let git = |args: &[&str]| {
+                let o = std::process::Command::new("git")
+                    .args([
+                        "-c",
+                        "user.name=t",
+                        "-c",
+                        "user.email=t@example.invalid",
+                        "-c",
+                        "credential.helper=",
+                    ])
+                    .args(args)
+                    .current_dir(&work)
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .output()
+                    .unwrap();
+                assert!(
+                    o.status.success(),
+                    "git {}: {}",
+                    args[0],
+                    String::from_utf8_lossy(&o.stderr).replace(&self.password, "***")
+                );
+            };
+            git(&["init", "-q", "-b", "main"]);
+            git(&["add", "."]);
+            git(&["commit", "-q", "-m", "ci"]);
+            let remote = format!(
+                "http://{}:{}@{}/ciadmin/ci.git",
+                self.user,
+                self.password,
+                self.url.trim_start_matches("http://")
+            );
+            git(&["push", "-q", &remote, "HEAD:refs/heads/main", "--force"]);
+        }
+
+        /// Our slot's command (the same arguments `SlotCtx::devplat_args` builds), pointed at this server.
+        fn slot_args(&self) -> Vec<String> {
+            let mut ctx =
+                crate::backend::devplat_tests::ctx(ar_core::config::Platform::Windows, &[]);
+            let d = ctx.devplat.as_mut().unwrap();
+            d.url = self.url.clone();
+            d.credential_file = self.cred_file.display().to_string();
+            ctx.devplat_args().unwrap()
+        }
+
+        fn jobs(&self) -> Vec<Value> {
+            self.rt.block_on(self.forge().pool_jobs(0)).unwrap()
+        }
+
+        fn job(&self, name: &str) -> Option<Value> {
+            self.jobs().into_iter().rev().find(|j| j["name"] == name)
+        }
+
+        fn wait_job(&self, name: &str, secs: u64, ok: impl Fn(&Value) -> bool) -> Value {
+            let end = std::time::Instant::now() + Duration::from_secs(secs);
+            loop {
+                if let Some(j) = self.job(name) {
+                    if ok(&j) {
+                        return j;
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < end,
+                    "timed out waiting for job {name}: {:?}",
+                    self.job(name)
+                );
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+
+        /// Run the slot command to the end and fail the test if it hangs.
+        fn run_slot_once(&self) -> std::process::Output {
+            let mut child = std::process::Command::new(&self.bin)
+                .args(self.slot_args())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let end = std::time::Instant::now() + Duration::from_secs(180);
+            while child.try_wait().unwrap().is_none() {
+                if std::time::Instant::now() > end {
+                    kill_tree(&mut child);
+                    panic!("the slot command did not finish");
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            child.wait_with_output().unwrap()
+        }
+
+        fn verdict(&self, job: &Value) -> ar_core::classify::Verdict {
+            let f = self.rt.block_on(self.forge().job_facts("farm", job, false));
+            classify(&f)
+        }
+    }
+
+    /// A job that succeeds, a job that fails, and a runner that dies mid-job, end to end:
+    /// AutoRunners' slot command claims each job, DevPlat records the result, and AutoRunners classifies it.
+    /// Ignored by default; needs `AR_DEVPLAT_BIN` (a devplat executable) and `git`. Takes about three minutes
+    /// because DevPlat gives a silent runner two minutes before it counts as gone.
+    #[test]
+    #[ignore = "needs AR_DEVPLAT_BIN: a devplat executable built from the DevPlat repo"]
+    fn devplat_server_full_job_cycle() {
+        let Ok(bin) = std::env::var("AR_DEVPLAT_BIN") else {
+            eprintln!("AR_DEVPLAT_BIN is not set; skipping");
+            return;
+        };
+        let site = Site::start(&bin);
+
+        // 1. a job that succeeds
+        site.push_pipeline(
+            "jobs:\n  good:\n    runner: 'pool:farm'\n    steps:\n      - run: echo hello\n",
+            1,
+        );
+        site.wait_job("good", 30, |j| j["status"] == "queued");
+        let out = site.run_slot_once();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let good = site.wait_job("good", 30, |j| j["status"] == "completed");
+        assert_eq!(good["conclusion"], "success", "{good}");
+        assert_eq!(site.verdict(&good), ar_core::classify::Verdict::Success);
+
+        // 2. a job that fails: reason real, finished, not queued again
+        site.push_pipeline(
+            "jobs:\n  bad:\n    runner: 'pool:farm'\n    steps:\n      - run: exit 1\n",
+            2,
+        );
+        site.wait_job("bad", 30, |j| j["status"] == "queued");
+        let out = site.run_slot_once();
+        assert!(
+            !out.status.success(),
+            "a failed job must make the runner exit non-zero"
+        );
+        let bad = site.wait_job("bad", 30, |j| j["status"] == "completed");
+        assert_eq!(bad["conclusion"], "failure", "{bad}");
+        assert_eq!(bad["reason"], "real", "{bad}");
+        assert_eq!(bad["retries"], 0, "{bad}");
+        assert!(matches!(
+            site.verdict(&bad),
+            ar_core::classify::Verdict::Real(_)
+        ));
+        std::thread::sleep(Duration::from_secs(12));
+        assert_eq!(
+            site.job("bad").unwrap()["status"],
+            "completed",
+            "a real failure must not be requeued"
+        );
+
+        // 3. the runner dies mid-job: DevPlat expires it as infrastructure and queues it again
+        site.push_pipeline(
+            "jobs:\n  slow:\n    runner: 'pool:farm'\n    steps:\n      - run: sleep 300\n",
+            3,
+        );
+        site.wait_job("slow", 30, |j| j["status"] == "queued");
+        let mut runner = std::process::Command::new(&bin)
+            .args(site.slot_args())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        site.wait_job("slow", 60, |j| j["status"] == "in_progress");
+        kill_tree(&mut runner);
+        let again = site.wait_job("slow", 300, |j| {
+            j["status"] == "queued" && j["retries"] == 1
+        });
+        assert_eq!(again["reason"], "infra", "{again}");
+    }
 }
