@@ -40,7 +40,7 @@ pub fn ops() -> Vec<OpSpec> {
         OpSpec { name: "telemetry", title: "Telemetry", summary: "Live CPU, threads and RAM against the budget, WSL VM and sccache hit rates.", destructive: false, read_only: true, method: "GET", path: "/api/v1/telemetry", params: none() },
         OpSpec { name: "config_get", title: "Get config", summary: "The current configuration (repos, pools, budgets, recovery, interfaces).", destructive: false, read_only: true, method: "GET", path: "/api/v1/config", params: none() },
         OpSpec { name: "config_validate", title: "Validate config", summary: "Check a configuration against the thread/RAM budget and all rules without applying it.", destructive: false, read_only: true, method: "POST", path: "/api/v1/config/validate", params: obj(json!({"config": {"type": "object"}}), &["config"]) },
-        OpSpec { name: "config_set", title: "Replace config", summary: "Validate and apply a whole configuration. Removing a repo or pool requires confirm.", destructive: false, read_only: false, method: "PUT", path: "/api/v1/config", params: obj(json!({"config": {"type": "object"}, "confirm": confirm()}), &["config"]) },
+        OpSpec { name: "config_set", title: "Replace config", summary: "Validate and apply a whole configuration. Needs confirm: a replacement can drop repos, pools and limits.", destructive: true, read_only: false, method: "PUT", path: "/api/v1/config", params: obj(json!({"config": {"type": "object"}, "confirm": confirm()}), &["config"]) },
         OpSpec { name: "start", title: "Start", summary: "Start runner slots (all, or one pool). Each slot must pass its health check before it registers.", destructive: false, read_only: false, method: "POST", path: "/api/v1/start", params: obj(json!({"pool": pool_opt()}), &[]) },
         OpSpec { name: "pause", title: "Pause", summary: "Stop taking new jobs. With drain (default) a running job finishes first; otherwise it is stopped and re-run later.", destructive: false, read_only: false, method: "POST", path: "/api/v1/pause", params: obj(json!({"pool": pool_opt(), "drain": {"type": "boolean", "default": true}}), &[]) },
         OpSpec { name: "resume", title: "Resume", summary: "Resume paused or quarantined slots (they are health-checked again first).", destructive: false, read_only: false, method: "POST", path: "/api/v1/resume", params: obj(json!({"pool": pool_opt()}), &[]) },
@@ -166,5 +166,10 @@ mod tests {
                 o.name
             );
         }
+    }
+    #[test]
+    fn config_set_is_destructive() {
+        assert!(check_confirm("config_set", &json!({"config": {}})).is_err());
+        assert!(check_confirm("config_set", &json!({"config": {}, "confirm": true})).is_ok());
     }
 }

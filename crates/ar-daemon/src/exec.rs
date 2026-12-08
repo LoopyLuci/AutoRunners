@@ -666,3 +666,39 @@ fn remember_paused(d: &crate::daemon::Daemon, pool: Option<&str>, paused: bool) 
     let body: Vec<String> = pools.into_iter().collect();
     let _ = std::fs::write(d.data.join("paused-pools"), body.join("\n"));
 }
+
+#[cfg(test)]
+mod tests {
+    /// Operation names that have a match arm in `execute`.
+    fn dispatch_arms() -> std::collections::BTreeSet<String> {
+        let src = include_str!("exec.rs");
+        let start = src.find("pub async fn execute").unwrap();
+        let body = &src[start..];
+        let end = body.find("\n}\n").unwrap();
+        let mut out = std::collections::BTreeSet::new();
+        for line in body[..end].lines() {
+            // arms of the top-level `match op` sit at exactly 8 spaces
+            if !line.starts_with("        \"") || !line.contains("=>") {
+                continue;
+            }
+            let head = line.split("=>").next().unwrap();
+            for t in head.split('|') {
+                out.insert(t.trim().trim_matches('"').to_string());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_op_has_a_dispatch_arm_and_vice_versa() {
+        let arms = dispatch_arms();
+        let ops: std::collections::BTreeSet<String> = ar_core::ops::ops()
+            .iter()
+            .map(|o| o.name.to_string())
+            .collect();
+        let no_arm: Vec<_> = ops.difference(&arms).collect();
+        let no_spec: Vec<_> = arms.difference(&ops).collect();
+        assert!(no_arm.is_empty(), "ops without a dispatch arm: {no_arm:?}");
+        assert!(no_spec.is_empty(), "arms without an OpSpec: {no_spec:?}");
+    }
+}
