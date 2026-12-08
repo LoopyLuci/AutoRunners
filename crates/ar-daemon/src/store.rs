@@ -170,6 +170,21 @@ pub struct Killed {
     pub at: DateTime<Utc>,
     pub why: String,
 }
+/// Is there a supervisor-kill entry for this runner + job within 30 minutes of the job's completion?
+pub fn killed_by_us(
+    killed: &[Killed],
+    runner: &str,
+    job: &str,
+    done: Option<DateTime<Utc>>,
+) -> bool {
+    killed.iter().any(|k| {
+        k.runner == runner
+            && k.job == job
+            && done
+                .map(|d| (d - k.at).num_minutes().abs() < 30)
+                .unwrap_or(true)
+    })
+}
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Rerun {
     pub repo: String,
@@ -251,5 +266,23 @@ mod tests {
     #[test]
     fn empty_ledger_counts_nothing() {
         assert!(count_finished_by_slot(&[]).is_empty());
+    }
+
+    #[test]
+    fn supervisor_kill_matches_runner_job_and_time() {
+        let at = Utc::now();
+        let k = vec![Killed {
+            runner: "r1".into(),
+            job: "build".into(),
+            at,
+            why: "sleep".into(),
+        }];
+        let soon = Some(at + chrono::Duration::minutes(5));
+        let late = Some(at + chrono::Duration::minutes(90));
+        assert!(killed_by_us(&k, "r1", "build", soon));
+        assert!(killed_by_us(&k, "r1", "build", None));
+        assert!(!killed_by_us(&k, "r1", "build", late));
+        assert!(!killed_by_us(&k, "r2", "build", soon));
+        assert!(!killed_by_us(&k, "r1", "test", soon));
     }
 }

@@ -104,6 +104,17 @@ pub fn infra_streak(prev: u32, killed_by_us: bool, quarantine_after: u32) -> (u3
 }
 
 impl Daemon {
+    /// Did AutoRunners itself stop this job (sleep, pause, shutdown)? Matches the supervisor-kill ledger on
+    /// runner + job name within 30 minutes of the job's completion. Shared by the scan and the manual re-run.
+    pub fn was_killed_by_us(
+        &self,
+        runner: &str,
+        job: &str,
+        done: Option<chrono::DateTime<Utc>>,
+    ) -> bool {
+        crate::store::killed_by_us(&self.ledger.l.lock().killed, runner, job, done)
+    }
+
     pub fn new(cfg: Config, cfg_path: PathBuf, data: PathBuf, token: String) -> D {
         let gh = Gh::new(&cfg.host.gh);
         let (gtx, _) = watch::channel(0);
@@ -829,13 +840,7 @@ impl Daemon {
                         .as_str()
                         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                         .map(|t| t.with_timezone(&Utc));
-                    let killed = self.ledger.l.lock().killed.iter().any(|k| {
-                        k.runner == rn
-                            && k.job == jn
-                            && done
-                                .map(|d| (d - k.at).num_minutes().abs() < 30)
-                                .unwrap_or(true)
-                    });
+                    let killed = self.was_killed_by_us(&rn, &jn, done);
                     let mut facts = ar_core::classify::JobFacts {
                         conclusion: j["conclusion"].as_str().map(String::from),
                         killed_by_supervisor: killed,

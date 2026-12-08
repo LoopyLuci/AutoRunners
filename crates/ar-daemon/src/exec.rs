@@ -565,8 +565,18 @@ async fn rerun_infra(d: &D, repo: &str, id: u64, dry: bool) -> R {
     }) {
         failed_total += 1;
         let jid = j["id"].as_u64().unwrap_or(0);
+        let done = j["completed_at"]
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|t| t.with_timezone(&chrono::Utc));
+        let killed = d.was_killed_by_us(
+            j["runner_name"].as_str().unwrap_or(""),
+            j["name"].as_str().unwrap_or(""),
+            done,
+        );
         let mut f = ar_core::classify::JobFacts {
             conclusion: j["conclusion"].as_str().map(String::from),
+            killed_by_supervisor: killed,
             ..Default::default()
         };
         f.steps = j["steps"]
@@ -581,7 +591,9 @@ async fn rerun_infra(d: &D, repo: &str, id: u64, dry: bool) -> R {
             })
             .unwrap_or_default();
         f.annotations = d.gh.annotations(repo, jid).await;
-        f.log = d.gh.job_log(repo, jid).await;
+        if !killed {
+            f.log = d.gh.job_log(repo, jid).await;
+        }
         let v = ar_core::classify::classify(&f);
         if v.is_infra() {
             infra.push(jid);
