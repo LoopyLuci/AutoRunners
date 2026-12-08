@@ -270,8 +270,8 @@ pub async fn execute(d: &D, op: &str, p: Value) -> R {
                 .await
                 .map_err(|x| format!("cannot read {slug} on GitHub: {x}"))?;
             c.repos.push(Repo {
-                slug: slug.clone(),
                 enabled: b(&p, "enabled").unwrap_or(true),
+                ..Repo::github(&slug)
             });
             apply(d, c, &format!("repo {slug} added"))
         }
@@ -546,14 +546,17 @@ pub async fn unregister(d: &D, repo: &str, also: &[String], only: Option<&str>) 
 }
 
 async fn rerun_infra(d: &D, repo: &str, id: u64, dry: bool) -> R {
-    let run = d.gh.run(repo, id).await.map_err(e)?;
-    if run["status"].as_str() != Some("completed") {
+    let cfg = d.cfg.read().clone();
+    let forge = d.forge_for(&cfg, repo);
+    let jobs = forge.list_jobs(repo, id).await.map_err(e)?;
+    if jobs
+        .iter()
+        .any(|j| j["status"].as_str().is_some_and(|s| s != "completed"))
+    {
         return Err(format!(
-            "run {id} is still {}; it can be re-run when it completes",
-            run["status"].as_str().unwrap_or("?")
+            "run {id} is still running; it can be re-run when it completes"
         ));
     }
-    let jobs = d.gh.jobs(repo, id).await.map_err(e)?;
     let mut verdicts = vec![];
     let mut infra = vec![];
     let mut failed_total = 0;
@@ -574,26 +577,7 @@ async fn rerun_infra(d: &D, repo: &str, id: u64, dry: bool) -> R {
             j["name"].as_str().unwrap_or(""),
             done,
         );
-        let mut f = ar_core::classify::JobFacts {
-            conclusion: j["conclusion"].as_str().map(String::from),
-            killed_by_supervisor: killed,
-            ..Default::default()
-        };
-        f.steps = j["steps"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .map(|s| ar_core::classify::StepInfo {
-                        name: s["name"].as_str().unwrap_or("").into(),
-                        conclusion: s["conclusion"].as_str().map(String::from),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        f.annotations = d.gh.annotations(repo, jid).await;
-        if !killed {
-            f.log = d.gh.job_log(repo, jid).await;
-        }
+        let f = forge.job_facts(repo, j, killed).await;
         let v = ar_core::classify::classify(&f);
         if v.is_infra() {
             infra.push(jid);
@@ -607,13 +591,19 @@ async fn rerun_infra(d: &D, repo: &str, id: u64, dry: bool) -> R {
             json!({"run_id": id, "dry_run": dry, "verdicts": verdicts, "rerun": false, "note": if infra.is_empty() { "no infrastructure failures: nothing to re-run" } else { "dry run" }}),
         );
     }
+    if !forge.can_rerun() {
+        return Err(format!(
+            "{} infra failure(s) in run {id}: this forge requeues them itself (nothing to re-run from AutoRunners)",
+            infra.len()
+        ));
+    }
     match ar_core::classify::rerun_plan(&infra, failed_total) {
         ar_core::classify::RerunPlan::WholeRun => {
-            d.gh.rerun_failed(repo, id).await.map_err(e)?;
+            forge.rerun_failed(repo, id).await.map_err(e)?;
         }
         ar_core::classify::RerunPlan::Jobs(ids) => {
             for jid in &ids {
-                d.gh.rerun_job(repo, *jid).await.map_err(e)?;
+                forge.rerun_job(repo, *jid).await.map_err(e)?;
             }
         }
         ar_core::classify::RerunPlan::Nothing => {}

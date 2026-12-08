@@ -3,6 +3,7 @@ pub mod agent;
 pub mod classify;
 pub mod client;
 pub mod config;
+pub mod forge;
 pub mod mcp;
 pub mod model;
 pub mod ops;
@@ -73,5 +74,67 @@ mod config_tests {
     fn cpu_helpers() {
         assert_eq!(cpu_list(&[3, 4, 5]), "3-5");
         assert_eq!(affinity_mask(&[0, 2]), 5);
+    }
+    fn devplat_cfg() -> Config {
+        let mut c = sample();
+        c.repos.push(Repo {
+            slug: "devplat-main".into(),
+            enabled: true,
+            forge: ForgeKind::Devplat,
+            url: Some("https://devplat.example".into()),
+            credential_file: Some("cred.txt".into()),
+            pool: Some("farm".into()),
+        });
+        for p in &mut c.pools {
+            p.repo = "devplat-main".into();
+        }
+        c.host.devplat_windows = Some(r"C:\tools\devplat.exe".into());
+        c.host.devplat_wsl = Some("/usr/local/bin/devplat".into());
+        c
+    }
+    #[test]
+    fn github_is_the_default_forge() {
+        let c = Config::from_toml(
+            "[host]
+name=\"h\"
+runner_version=\"1\"
+[budget]
+max_threads=4
+max_memory_mb=4096
+wsl_vm_processors=4
+wsl_vm_memory_mb=4096
+[[repo]]
+slug=\"a/b\"
+",
+        )
+        .unwrap();
+        assert_eq!(c.repos[0].forge, ForgeKind::Github);
+        assert!(c.repos[0].url.is_none());
+    }
+    #[test]
+    fn devplat_repo_round_trips_and_validates() {
+        let c = devplat_cfg();
+        let again = Config::from_toml(&c.to_toml().unwrap()).unwrap();
+        assert_eq!(again, c);
+        assert_eq!(again.forge_of("devplat-main"), ForgeKind::Devplat);
+        let errs = c.validate(24);
+        assert!(errs.is_empty(), "{errs:?}");
+    }
+    #[test]
+    fn devplat_repo_needs_url_pool_credential_and_executables() {
+        let mut c = devplat_cfg();
+        c.repos.last_mut().unwrap().url = Some("ftp://x".into());
+        c.repos.last_mut().unwrap().pool = Some("bad name".into());
+        c.repos.last_mut().unwrap().credential_file = None;
+        let errs = c.validate(24).join(" | ");
+        assert!(errs.contains("url must start"), "{errs}");
+        assert!(errs.contains("pool must be"), "{errs}");
+        assert!(errs.contains("credential_file"), "{errs}");
+        let mut c = devplat_cfg();
+        c.host.devplat_windows = None;
+        c.host.devplat_wsl = Some("relative/devplat".into());
+        let errs = c.validate(24).join(" | ");
+        assert!(errs.contains("host.devplat_windows"), "{errs}");
+        assert!(errs.contains("must be a full path"), "{errs}");
     }
 }

@@ -1,5 +1,9 @@
 //! GitHub access through the `gh` CLI (uses the user's existing keyring login; AutoRunners stores no GitHub token).
 use anyhow::{anyhow, Context, Result};
+use ar_core::classify::{JobFacts, StepInfo};
+use ar_core::config::ForgeKind;
+use ar_core::forge::Forge;
+use async_trait::async_trait;
 use serde_json::Value;
 use std::time::Duration;
 
@@ -128,10 +132,6 @@ impl Gh {
         runs.truncate(per_page as usize);
         Ok(runs)
     }
-    pub async fn run(&self, repo: &str, id: u64) -> Result<Value> {
-        self.api("GET", &format!("repos/{repo}/actions/runs/{id}"))
-            .await
-    }
     pub async fn jobs(&self, repo: &str, run: u64) -> Result<Vec<Value>> {
         self.paged(
             &format!("repos/{repo}/actions/runs/{run}/jobs"),
@@ -189,6 +189,67 @@ impl Gh {
     }
     pub async fn ok(&self) -> bool {
         self.api("GET", "rate_limit").await.is_ok()
+    }
+}
+
+/// GitHub behind the [`Forge`] trait: every call goes through the existing `gh` wrappers above.
+pub struct GithubForge(pub Gh);
+
+#[async_trait]
+impl Forge for GithubForge {
+    fn kind(&self) -> ForgeKind {
+        ForgeKind::Github
+    }
+    async fn registration_token(&self, repo: &str) -> Result<String> {
+        self.0.registration_token(repo).await
+    }
+    async fn unregister(&self, repo: &str, runner_id: u64) -> Result<()> {
+        self.0.delete_runner(repo, runner_id).await
+    }
+    async fn list_runs(&self, repo: &str, limit: u32) -> Result<Vec<Value>> {
+        self.0.recent_runs(repo, limit).await
+    }
+    async fn list_jobs(&self, repo: &str, run: u64) -> Result<Vec<Value>> {
+        self.0.jobs(repo, run).await
+    }
+    async fn job_log(&self, repo: &str, job: u64) -> String {
+        self.0.job_log(repo, job).await
+    }
+    async fn annotations(&self, repo: &str, job: u64) -> Vec<String> {
+        self.0.annotations(repo, job).await
+    }
+    fn can_rerun(&self) -> bool {
+        true
+    }
+    async fn rerun_failed(&self, repo: &str, run: u64) -> Result<()> {
+        self.0.rerun_failed(repo, run).await
+    }
+    async fn rerun_job(&self, repo: &str, job: u64) -> Result<()> {
+        self.0.rerun_job(repo, job).await
+    }
+    async fn job_facts(&self, repo: &str, job: &Value, killed_by_supervisor: bool) -> JobFacts {
+        let jid = job["id"].as_u64().unwrap_or(0);
+        let mut f = JobFacts {
+            conclusion: job["conclusion"].as_str().map(String::from),
+            killed_by_supervisor,
+            ..Default::default()
+        };
+        f.steps = job["steps"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|s| StepInfo {
+                        name: s["name"].as_str().unwrap_or("").into(),
+                        conclusion: s["conclusion"].as_str().map(String::from),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        f.annotations = self.0.annotations(repo, jid).await;
+        if !killed_by_supervisor {
+            f.log = self.0.job_log(repo, jid).await;
+        }
+        f
     }
 }
 

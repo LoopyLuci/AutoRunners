@@ -26,6 +26,12 @@ pub struct Host {
     pub runner_version: String,
     #[serde(default = "d_gh")]
     pub gh: String,
+    /// The `devplat` executable used by DevPlat pools on Windows (full path on this machine).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devplat_windows: Option<String>,
+    /// The `devplat` executable used by DevPlat pools in WSL (full path inside the distro).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devplat_wsl: Option<String>,
 }
 fn d_gh() -> String {
     "gh".into()
@@ -109,10 +115,50 @@ impl Default for Interfaces {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Repo {
-    /// owner/name
+    /// GitHub: owner/name. DevPlat: any short id for this forge (used in pool config, logs and the job list).
     pub slug: String,
     #[serde(default = "d_true")]
     pub enabled: bool,
+    /// Which forge hosts this repo. GitHub when omitted.
+    #[serde(default)]
+    pub forge: ForgeKind,
+    /// DevPlat only: the server's address, such as https://devplat.example.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// DevPlat only: a file holding the runner pool's credential (read by the `devplat` runner, never logged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_file: Option<String>,
+    /// DevPlat only: the name of the runner pool on the DevPlat server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ForgeKind {
+    #[default]
+    Github,
+    Devplat,
+}
+impl Repo {
+    pub fn github(slug: &str) -> Self {
+        Self {
+            slug: slug.into(),
+            enabled: true,
+            forge: ForgeKind::Github,
+            url: None,
+            credential_file: None,
+            pool: None,
+        }
+    }
+}
+
+/// Names a DevPlat pool or label may have (mirrors the server's rule).
+pub fn devplat_name_ok(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 40
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 fn d_true() -> bool {
     true
@@ -226,6 +272,12 @@ impl Config {
     pub fn repo_enabled(&self, slug: &str) -> bool {
         self.repos.iter().any(|r| r.slug == slug && r.enabled)
     }
+    pub fn repo(&self, slug: &str) -> Option<&Repo> {
+        self.repos.iter().find(|r| r.slug == slug)
+    }
+    pub fn forge_of(&self, slug: &str) -> ForgeKind {
+        self.repo(slug).map(|r| r.forge).unwrap_or_default()
+    }
     pub fn pool(&self, id: &str) -> Option<&Pool> {
         self.pools.iter().find(|p| p.id == id)
     }
@@ -257,8 +309,60 @@ impl Config {
         let mut wsl: BTreeMap<String, (u32, u64)> = BTreeMap::new();
         let re = regex::Regex::new(r"^[a-z0-9][a-z0-9-]{0,23}$").unwrap();
         for r in &self.repos {
-            if r.slug.split('/').count() != 2 || r.slug.contains(' ') {
-                e.push(format!("repo '{}' must be owner/name", r.slug));
+            match r.forge {
+                ForgeKind::Github => {
+                    if r.slug.split('/').count() != 2 || r.slug.contains(' ') {
+                        e.push(format!("repo '{}' must be owner/name", r.slug));
+                    }
+                }
+                ForgeKind::Devplat => {
+                    if r.slug.is_empty() || r.slug.contains(' ') {
+                        e.push(format!(
+                            "devplat repo '{}': slug must be a short id without spaces",
+                            r.slug
+                        ));
+                    }
+                    match r.url.as_deref() {
+                        Some(u) if u.starts_with("http://") || u.starts_with("https://") => {}
+                        _ => e.push(format!(
+                            "devplat repo '{}': url must start with http:// or https://",
+                            r.slug
+                        )),
+                    }
+                    match r.credential_file.as_deref() {
+                        Some(f) if !f.trim().is_empty() => {}
+                        _ => e.push(format!(
+                            "devplat repo '{}': credential_file is required",
+                            r.slug
+                        )),
+                    }
+                    match r.pool.as_deref() {
+                        Some(p) if devplat_name_ok(p) => {}
+                        _ => e.push(format!("devplat repo '{}': pool must be the DevPlat pool name (letters, digits, '-', '_', '.')", r.slug)),
+                    }
+                }
+            }
+        }
+        for (field, v, win) in [
+            ("host.devplat_windows", &self.host.devplat_windows, true),
+            ("host.devplat_wsl", &self.host.devplat_wsl, false),
+        ] {
+            if let Some(path) = v {
+                let ok = if win {
+                    path.len() > 3 && (path.as_bytes()[1] == b':' || path.starts_with("\\\\"))
+                } else {
+                    path.starts_with('/')
+                };
+                if !ok {
+                    e.push(format!(
+                        "{field} must be a full path ({})",
+                        if win {
+                            r"like C:\tools\devplat.exe"
+                        } else {
+                            "like /usr/local/bin/devplat"
+                        }
+                    ));
+                }
             }
         }
         for p in &self.pools {
@@ -325,6 +429,18 @@ impl Config {
             }
             if !self.repo_enabled(&p.repo) {
                 continue;
+            }
+            if self.forge_of(&p.repo) == ForgeKind::Devplat && p.enabled && p.count > 0 {
+                let (field, set) = match p.platform {
+                    Platform::Windows => ("host.devplat_windows", &self.host.devplat_windows),
+                    Platform::Wsl => ("host.devplat_wsl", &self.host.devplat_wsl),
+                };
+                if set.is_none() {
+                    e.push(format!(
+                        "pool '{}': DevPlat pools need {field} (the devplat executable)",
+                        p.id
+                    ));
+                }
             }
             match p.platform {
                 Platform::Windows => win_threads += p.total_threads(),

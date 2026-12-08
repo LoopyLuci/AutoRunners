@@ -104,6 +104,20 @@ pub fn infra_streak(prev: u32, killed_by_us: bool, quarantine_after: u32) -> (u3
 }
 
 impl Daemon {
+    /// The forge a repo lives on. GitHub goes through the `gh` CLI; DevPlat through its REST API.
+    pub fn forge_for(&self, cfg: &Config, repo: &str) -> Arc<dyn ar_core::forge::Forge> {
+        match cfg.repo(repo) {
+            Some(r) if r.forge == ar_core::config::ForgeKind::Devplat => {
+                Arc::new(crate::devplat::DevplatForge::new(
+                    r.url.as_deref().unwrap_or(""),
+                    r.pool.as_deref().unwrap_or(""),
+                    r.credential_file.as_deref().unwrap_or(""),
+                ))
+            }
+            _ => Arc::new(crate::github::GithubForge(self.gh.clone())),
+        }
+    }
+
     /// Did AutoRunners itself stop this job (sleep, pause, shutdown)? Matches the supervisor-kill ledger on
     /// runner + job name within 30 minutes of the job's completion. Shared by the scan and the manual re-run.
     pub fn was_killed_by_us(
@@ -768,7 +782,8 @@ impl Daemon {
             l.killed.retain(|k| k.at > since);
         }
         for repo in repos {
-            let runs = match self.gh.recent_runs(&repo, 40).await {
+            let forge = self.forge_for(&cfg, &repo);
+            let runs = match forge.list_runs(&repo, 40).await {
                 Ok(r) => r,
                 Err(e) => {
                     self.ev(
@@ -803,7 +818,7 @@ impl Daemon {
                     self.ledger.l.lock().evaluated.push((id, attempt));
                     continue;
                 }
-                let jobs = match self.gh.jobs(&repo, id).await {
+                let jobs = match forge.list_jobs(&repo, id).await {
                     Ok(j) => j,
                     Err(_) => continue,
                 };
@@ -841,26 +856,7 @@ impl Daemon {
                         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                         .map(|t| t.with_timezone(&Utc));
                     let killed = self.was_killed_by_us(&rn, &jn, done);
-                    let mut facts = ar_core::classify::JobFacts {
-                        conclusion: j["conclusion"].as_str().map(String::from),
-                        killed_by_supervisor: killed,
-                        ..Default::default()
-                    };
-                    facts.steps = j["steps"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .map(|s| ar_core::classify::StepInfo {
-                                    name: s["name"].as_str().unwrap_or("").into(),
-                                    conclusion: s["conclusion"].as_str().map(String::from),
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    facts.annotations = self.gh.annotations(&repo, jid).await;
-                    if !killed {
-                        facts.log = self.gh.job_log(&repo, jid).await;
-                    }
+                    let facts = forge.job_facts(&repo, j, killed).await;
                     let v = ar_core::classify::classify(&facts);
                     // record the verdict in job history + slot counters
                     let vtxt = match &v {
@@ -932,6 +928,11 @@ impl Daemon {
                     self.ledger.save();
                     continue;
                 }
+                if !forge.can_rerun() {
+                    self.evd("recovery", "info", None, format!("{repo} run {id}: {} infra failure(s); this forge requeues them itself, nothing to re-run from here", infra.len()), json!({"run_id": id}));
+                    self.ledger.save();
+                    continue;
+                }
                 if attempt >= cfg.recovery.max_run_attempts as u64 {
                     self.evd("recovery", "warn", None, format!("{repo} run {id}: infra failure(s) but run is on attempt {attempt} (cap {}); not re-running", cfg.recovery.max_run_attempts), json!({"run_id": id}));
                     self.ledger.save();
@@ -940,13 +941,13 @@ impl Daemon {
                 let (how, res) = if all_failed_are_our_infra {
                     (
                         "rerun-failed-jobs (gh run rerun --failed)",
-                        self.gh.rerun_failed(&repo, id).await,
+                        forge.rerun_failed(&repo, id).await,
                     )
                 } else {
                     // Mixed: re-run every infra-failed job one by one; real failures are never re-run.
                     let mut res = Ok(());
                     for (jid, _) in &infra {
-                        if let Err(e) = self.gh.rerun_job(&repo, *jid).await {
+                        if let Err(e) = forge.rerun_job(&repo, *jid).await {
                             res = Err(e);
                             break;
                         }

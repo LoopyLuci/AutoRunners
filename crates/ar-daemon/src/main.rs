@@ -4,6 +4,7 @@ mod agents;
 mod autostart;
 mod backend;
 mod daemon;
+mod devplat;
 mod exec;
 mod github;
 mod http;

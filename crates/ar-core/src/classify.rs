@@ -35,6 +35,8 @@ pub struct JobFacts {
     pub log: String,
     /// AutoRunners itself stopped this job (sleep, pause, shutdown) while it was running.
     pub killed_by_supervisor: bool,
+    /// The forge's own verdict when it records one (DevPlat's finish `reason`): "infra" or "real".
+    pub forge_reason: Option<String>,
 }
 
 /// (pattern, reason). Lower-cased substring match against annotations + the log text of failed steps only.
@@ -161,6 +163,19 @@ pub fn classify(f: &JobFacts) -> Verdict {
         return Verdict::Infra(
             "stopped by AutoRunners while running (sleep, pause or shutdown)".into(),
         );
+    }
+    match f.forge_reason.as_deref() {
+        Some("infra") => {
+            return Verdict::Infra(
+                f.annotations
+                    .first()
+                    .filter(|m| !m.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| "the runner reported an infrastructure failure".into()),
+            )
+        }
+        Some("real") => return Verdict::Real("the job failed".into()),
+        _ => {}
     }
     let hay = format!("{}\n{}", f.annotations.join("\n"), failed_step_log(&f.log)).to_lowercase();
     for (p, why) in INFRA_PATTERNS {
@@ -376,5 +391,19 @@ error: No space left on device
         assert_eq!(rerun_plan(&[], 2), RerunPlan::Nothing);
         assert_eq!(rerun_plan(&[1, 2], 2), RerunPlan::WholeRun);
         assert_eq!(rerun_plan(&[1, 2], 3), RerunPlan::Jobs(vec![1, 2]));
+    }
+
+    #[test]
+    fn forge_reason_decides_for_forges_that_record_one() {
+        let mut j = job("failure", "", vec![step("job", "failure")]);
+        j.forge_reason = Some("real".into());
+        assert!(matches!(classify(&j), Verdict::Real(_)));
+        j.forge_reason = Some("infra".into());
+        j.annotations = vec!["disk full".into()];
+        assert_eq!(classify(&j), Verdict::Infra("disk full".into()));
+        // a real reason never turns into infra by pattern
+        j.forge_reason = Some("real".into());
+        j.annotations = vec!["no space left on device".into()];
+        assert!(matches!(classify(&j), Verdict::Real(_)));
     }
 }
