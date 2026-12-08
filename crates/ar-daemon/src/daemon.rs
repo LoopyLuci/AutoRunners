@@ -76,6 +76,7 @@ pub struct Daemon {
     pub host_cpus: u32,
     pub tele_tx: tokio::sync::broadcast::Sender<Telemetry>,
     pub sccache: RwLock<BTreeMap<String, SccacheStats>>,
+    pub fabric: crate::fabric::Fabric,
 }
 
 pub type D = Arc<Daemon>;
@@ -159,6 +160,7 @@ impl Daemon {
             host_cpus: host_cpus(),
             tele_tx: ttx,
             sccache: RwLock::new(sccache_seed),
+            fabric: Default::default(),
         })
     }
 
@@ -1259,6 +1261,7 @@ impl Daemon {
                 .map(|r| serde_json::to_value(r).unwrap())
                 .collect(),
             last_power_event: self.events.last_of("power"),
+            fabric: self.fabric.snapshot(&cfg.fabric),
         }
     }
 

@@ -24,6 +24,29 @@ mod config_tests {
         assert!(c.total_threads() <= 20);
     }
     #[test]
+    fn fabric_section_is_optional_and_off_by_default() {
+        let c = sample();
+        assert!(!c.fabric.enabled);
+        assert!(
+            !c.to_toml().unwrap().contains("[fabric]"),
+            "an untouched section is not written back"
+        );
+        let on = format!(
+            "{}
+[fabric]
+enabled = true
+url = \"http://127.0.0.1:7878\"
+",
+            c.to_toml().unwrap()
+        );
+        let c2 = Config::from_toml(&on).unwrap();
+        assert!(c2.fabric.enabled && c2.validate(24).is_empty());
+        assert!(c2.to_toml().unwrap().contains("[fabric]"));
+        let mut bad = c2.clone();
+        bad.fabric.url = "ftp://x".into();
+        assert!(bad.validate(24).iter().any(|e| e.contains("fabric.url")));
+    }
+    #[test]
     fn over_budget_rejected() {
         let mut c = sample();
         c.pools[0].count += 10;

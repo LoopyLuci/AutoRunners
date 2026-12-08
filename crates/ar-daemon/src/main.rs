@@ -6,6 +6,7 @@ mod backend;
 mod daemon;
 mod devplat;
 mod exec;
+mod fabric;
 mod github;
 mod http;
 mod power;
@@ -166,6 +167,7 @@ fn main() -> anyhow::Result<()> {
         }
         tokio::spawn(telemetry::run(d.clone()));
         power::start(d.clone());
+        tokio::spawn(fabric::run(d.clone()));
         let d2 = d.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(20)).await;

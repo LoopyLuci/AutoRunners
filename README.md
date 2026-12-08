@@ -28,7 +28,7 @@ smoke, recovery and interface suites passed (see `docs/PROGRESS.md`).
 
 | Crate | Binary | What it is |
 | --- | --- | --- |
-| `crates/ar-core` | — | Config + validation, the operations registry (32 ops), failure classification, API client, MCP tool mapping |
+| `crates/ar-core` | — | Config + validation, the operations registry (34 ops), failure classification, API client, MCP tool mapping |
 | `crates/ar-daemon` | `autorunnersd.exe` | The supervisor service: slot lifecycle, health gates, job tracking, recovery scans, sleep/wake handling, HTTP interfaces |
 | `crates/ar-cli` | `autorunners.exe` | CLI for every operation (`--json` output), MCP stdio server (`autorunners mcp`), Agent Client Protocol agent (`autorunners acp`) |
 | `apps/desktop/autorunners-gui` | `autorunners-gui.exe` | Native egui desktop GUI (no webview): fleet dashboard + diagnostics, pools, jobs, events, operations, interfaces, settings and config against the local service |
@@ -39,6 +39,34 @@ daily-rolling daemon log plus one log per slot under `logs\slots\`. The config f
 is `config\autorunners.toml` in this repo by default (override with
 `AUTORUNNERS_CONFIG` or `autorunnersd --config <path>`; a `config-path` file in the
 data dir takes precedence over the default).
+
+## ComputeFabric
+
+AutoRunners can register itself with the local ComputeFabric node (`cfd`) as a process service named `autorunners`.
+It is off by default and changes nothing about how runners work.
+
+```toml
+[fabric]
+enabled = false
+url = "http://127.0.0.1:7878"            # the node's API
+token_file = 'C:\ProgramData\AutoRunners\cf.token'   # optional; read on every call, never logged
+# node = "workstation"                    # optional: pin the service to this node
+# program = 'C:	oolsutorunnersd.exe'   # optional: defaults to this daemon's own executable
+```
+
+When enabled the daemon calls `services.create {spec, start: false}` once (it lists the node's services first and
+skips the call when `autorunners` already exists), then re-reads the service every minute (every 30 s while the node
+cannot be reached) and reports it. The service is created **stopped**: starting it would run a second daemon next to
+this one. Its spec is `runtime.process` with the daemon's executable and `--config <this config>`, restart
+`on_failure`, port and TCP health probe on the `interfaces.bind` port.
+
+The program must be listed in the node's `worker.programs` (or `worker.exec_allow`) before the node will start the
+service; registration itself does not need that.
+
+Status: `autorunners status` shows a `computefabric:` line, `autorunners fabric` (or the `fabric` op over REST, MCP and
+A2A) returns the full record (`registered`, `service_state`, `reachable`, `last_ok`, `last_error`), and the same appears
+as `fabric` in `status`. The GUI's **Settings** page has the on/off control, node url and token file. `fabric_set`
+changes them (`enabled`, `url`, `token_file`, `node`, `program`) and takes effect at once.
 
 ## Forges: GitHub and DevPlat
 

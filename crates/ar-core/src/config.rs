@@ -12,6 +12,8 @@ pub struct Config {
     pub health: Health,
     #[serde(default)]
     pub interfaces: Interfaces,
+    #[serde(default, skip_serializing_if = "Fabric::is_default")]
+    pub fabric: Fabric,
     #[serde(default, rename = "repo")]
     pub repos: Vec<Repo>,
     #[serde(default, rename = "pool")]
@@ -110,6 +112,34 @@ impl Default for Interfaces {
             a2a: true,
             acp_comm: true,
         }
+    }
+}
+
+/// Optional registration with a local ComputeFabric node (`cfd`) as a process service named `autorunners`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Fabric {
+    pub enabled: bool,
+    /// The node's API address, such as http://127.0.0.1:7878.
+    pub url: String,
+    /// A file holding an API token for the node (read on every call, never logged). Empty: no token is sent.
+    pub token_file: String,
+    /// Pin the service to this node (a node id or name). Empty: the node you registered with chooses.
+    pub node: String,
+    /// The program to register. Empty: this daemon's own executable. It must be listed in the node's `worker.programs`.
+    pub program: String,
+}
+impl Fabric {
+    pub fn is_default(&self) -> bool {
+        *self == Fabric::default()
+    }
+    /// Problems that stop a registration from working. A disabled section is never a problem.
+    pub fn problems(&self) -> Vec<String> {
+        let mut e = Vec::new();
+        if self.enabled && !(self.url.starts_with("http://") || self.url.starts_with("https://")) {
+            e.push("fabric.url must start with http:// or https://".into());
+        }
+        e
     }
 }
 
@@ -306,6 +336,7 @@ impl Config {
                 self.budget.max_memory_mb
             ));
         }
+        e.extend(self.fabric.problems());
         let mut ids = BTreeSet::new();
         let mut roots = BTreeSet::new();
         let mut ports: BTreeSet<(String, u32, u32)> = BTreeSet::new();

@@ -1,0 +1,16 @@
+# DevPlat pipeline mirroring .github/workflows/ci.yml, for AutoRunners' own Windows pool (pool "ar-win").
+# Steps run in PowerShell on Windows; each step is one command so its exit code decides the step.
+on: [push, pull_request, manual]
+jobs:
+  test:
+    runner: pool:ar-win
+    labels: [windows]
+    branches: ["main"]
+    timeout_minutes: 30
+    steps:
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy (warnings denied)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --workspace

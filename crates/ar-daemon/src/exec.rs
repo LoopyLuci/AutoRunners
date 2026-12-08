@@ -414,6 +414,26 @@ pub async fn execute(d: &D, op: &str, p: Value) -> R {
             }
             apply(d, c, "interfaces changed")
         }
+        "fabric" => Ok(serde_json::to_value(d.fabric.snapshot(&d.cfg.read().fabric)).unwrap()),
+        "fabric_set" => {
+            let mut c = d.cfg.read().clone();
+            if let Some(v) = b(&p, "enabled") {
+                c.fabric.enabled = v;
+            }
+            for (k, f) in [
+                ("url", &mut c.fabric.url),
+                ("token_file", &mut c.fabric.token_file),
+                ("node", &mut c.fabric.node),
+                ("program", &mut c.fabric.program),
+            ] {
+                if let Some(v) = s(&p, k) {
+                    *f = v.trim().to_string();
+                }
+            }
+            let r = apply(d, c, "fabric changed")?;
+            d.fabric.wake.notify_one();
+            Ok(r)
+        }
         "token_rotate" => {
             let t = crate::new_token();
             std::fs::write(ar_core::client::token_path(), &t).map_err(e)?;
@@ -662,7 +682,11 @@ fn remember_paused(d: &crate::daemon::Daemon, pool: Option<&str>, paused: bool) 
 mod tests {
     /// Operation names that have a match arm in `execute`.
     fn dispatch_arms() -> std::collections::BTreeSet<String> {
-        let src = include_str!("exec.rs");
+        let src = include_str!("exec.rs").replace(
+            "
+", "
+",
+        );
         let start = src.find("pub async fn execute").unwrap();
         let body = &src[start..];
         let end = body.find("\n}\n").unwrap();
