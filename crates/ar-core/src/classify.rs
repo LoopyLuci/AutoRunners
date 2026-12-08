@@ -37,7 +37,7 @@ pub struct JobFacts {
     pub killed_by_supervisor: bool,
 }
 
-/// (pattern, reason). Lower-cased substring match against annotations + log.
+/// (pattern, reason). Lower-cased substring match against annotations + the log text of failed steps only.
 pub const INFRA_PATTERNS: &[(&str, &str)] = &[
     (
         "autorunners-simulated-infra-failure",
@@ -110,6 +110,29 @@ pub const INFRA_PATTERNS: &[(&str, &str)] = &[
     ),
 ];
 
+/// The part of a GitHub job log that belongs to failed steps. A log is split into sections at `##[group]`
+/// lines (one per step); a failed step is the one that carries a `##[error]` line. Text of steps that passed
+/// (for example a harmless "access to the path" warning) must never make a real failure look like infra.
+/// A log without any `##[group]` marker cannot be segmented and is used whole (self-test logs, other forges).
+pub fn failed_step_log(log: &str) -> String {
+    if !log.contains("##[group]") {
+        return log.to_string();
+    }
+    let mut sections: Vec<Vec<&str>> = vec![vec![]];
+    for line in log.lines() {
+        if line.contains("##[group]") {
+            sections.push(vec![]);
+        }
+        sections.last_mut().unwrap().push(line);
+    }
+    sections
+        .iter()
+        .filter(|s| s.iter().any(|l| l.contains("##[error]")))
+        .map(|s| s.join("\n"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub fn classify(f: &JobFacts) -> Verdict {
     match f.conclusion.as_deref() {
         Some("success") | Some("skipped") | Some("neutral") => return Verdict::Success,
@@ -120,7 +143,7 @@ pub fn classify(f: &JobFacts) -> Verdict {
             "stopped by AutoRunners while running (sleep, pause or shutdown)".into(),
         );
     }
-    let hay = format!("{}\n{}", f.annotations.join("\n"), f.log).to_lowercase();
+    let hay = format!("{}\n{}", f.annotations.join("\n"), failed_step_log(&f.log)).to_lowercase();
     for (p, why) in INFRA_PATTERNS {
         if hay.contains(p) {
             return Verdict::Infra((*why).into());
@@ -274,5 +297,58 @@ mod tests {
     #[test]
     fn oom_is_infra() {
         assert!(classify(&job("failure", "error: could not compile `gtk` (lib)\nCaused by: process didn't exit successfully: (signal: 9, SIGKILL: kill)", vec![step("Run cargo test","failure")])).is_infra());
+    }
+
+    const PASSING_STEP_NOISE: &str = "2026-01-01T00:00:00Z ##[group]Run actions/checkout@v4
+        2026-01-01T00:00:01Z warning: access to the path 'index.lock' is denied, retrying
+        2026-01-01T00:00:02Z ##[endgroup]
+        2026-01-01T00:00:03Z ##[group]Run cargo test
+        2026-01-01T00:00:04Z test result: FAILED. 41 passed; 1 failed
+        2026-01-01T00:00:05Z ##[error]Process completed with exit code 101.
+";
+
+    #[test]
+    fn pattern_in_passing_step_with_real_failure_is_real() {
+        let j = job(
+            "failure",
+            PASSING_STEP_NOISE,
+            vec![
+                step("Set up job", "success"),
+                step("Run cargo test", "failure"),
+            ],
+        );
+        assert_eq!(
+            classify(&j),
+            Verdict::Real("step 'Run cargo test' failed".into())
+        );
+    }
+    #[test]
+    fn pattern_in_failed_step_is_infra() {
+        let log = "##[group]Run build
+step ok
+##[endgroup]
+##[group]Run cargo test
+error: No space left on device
+##[error]Process completed with exit code 1.
+";
+        let j = job(
+            "failure",
+            log,
+            vec![
+                step("Set up job", "success"),
+                step("Run cargo test", "failure"),
+            ],
+        );
+        assert!(classify(&j).is_infra());
+    }
+    #[test]
+    fn failed_step_log_skips_passing_sections() {
+        let t = failed_step_log(PASSING_STEP_NOISE);
+        assert!(t.contains("FAILED"));
+        assert!(!t.to_lowercase().contains("access to the path"));
+    }
+    #[test]
+    fn unsegmented_log_is_used_whole() {
+        assert_eq!(failed_step_log("plain text"), "plain text");
     }
 }
