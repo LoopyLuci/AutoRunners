@@ -348,31 +348,6 @@ Sleep/wake:
   MSI (cab7d26f...) and autorunners-v0.1.3-win-x64.zip (b18c61b9...), all downloaded back and
   SHA-256 verified identical to the local builds. 0.1.1 remains untagged/superseded.
 
-## 2026-12-07 19:34 ET - 0.1.5: sccache job-end snapshots; heal holds through TD rerun
-- Job-finished events now carry the pool's last-probed sccache stats snapshot (telemetry::
-  sccache_snapshot_value, unit-tested) in the event `data`, so per-job cache history lands in
-  events.jsonl even though live counters reset whenever a slot server restarts. The snapshot is
-  best-effort (last probe, up to 30 s old) and only on the normal job-end path — Lost jobs whose
-  listener dies mid-job don't emit one. First live snapshots are expected at the next job finishes
-  under 0.1.5.
-- Heal-in-production evidence: during the forced rerun of TD CI run 47897285690's failed jobs
-  (check/audit/build-linux), primers deleted by job post-run steps were restored by the prepare()
-  heal and no slot was left quarantined at completion checks; the fleet ended all live/idle/
-  health-pass agreeing with GitHub. td-linux-2's build job was Lost once more (00:22:08Z, external
-  SIGTERM pattern) and exhausted its rerun cap, so the run completed failure — recorded honestly,
-  not a fleet fault. Counter persistence from 0.1.3 verified again on the 0.1.5 redeploy:
-  jobs_done seeded exactly from the ledger (td-linux 11/13/8, td-win 4/4) and sccache-state.json
-  written by the new probe loop.
-- Installer definitions bumped to 0.1.5 (scripts/installer). NSIS silent install to a scratch dir,
-  GUI launch, and uninstall verified on the 0.1.5 asset; MSI verified by msiexec /a extraction +
-  launch (built with light -sval for the remaining per-user ICE quirks; HKCU keypath and
-  RemoveFile/RemoveFolder cleanup are in the .wxs).
-- Release v0.1.5: tag pushed at 08ce6c3 only after CI green (run 47953166518; local gates on the
-  identical tree: fmt/clippy -D warnings clean, 32 tests). Release
-  https://github.com/LoopyLuci/AutoRunners/releases/tag/v0.1.5 carries NSIS setup (sha256 fd102e41...),
-  MSI (c14b3209...) and autorunners-v0.1.5-win-x64.zip (db05dd73...), all downloaded back and
-  SHA-256 verified identical to the local builds.
-
 ## 2026-12-07 17:17 ET - 0.1.4: native egui GUI replaces the Tauri shell; v0.1.4 released
 - apps/desktop/autorunners-gui is now a fully native Rust egui application (native window, no webview);
   the Tauri app and web frontend are removed, and deploy.ps1 installs autorunners-gui.exe from
@@ -404,3 +379,28 @@ Sleep/wake:
 - Release v0.1.4: https://github.com/LoopyLuci/AutoRunners/releases/tag/v0.1.4 carries NSIS setup
   (sha256 567a00eb...), MSI (c08ccb1f...) and autorunners-v0.1.4-win-x64.zip (52434744...), all
   downloaded back and SHA-256 verified identical to the local builds.
+
+## 2026-12-07 19:34 ET - 0.1.5: sccache job-end snapshots; heal holds through TD rerun
+- Job-finished events now carry the pool's last-probed sccache stats snapshot (telemetry::
+  sccache_snapshot_value, unit-tested) in the event `data`, so per-job cache history lands in
+  events.jsonl even though live counters reset whenever a slot server restarts. The snapshot is
+  best-effort (last probe, up to 30 s old) and only on the normal job-end path — Lost jobs whose
+  listener dies mid-job don't emit one. First live snapshots are expected at the next job finishes
+  under 0.1.5.
+- Heal-in-production evidence: during the forced rerun of TD CI run 47897285690's failed jobs
+  (check/audit/build-linux), primers deleted by job post-run steps were restored by the prepare()
+  heal and no slot was left quarantined at completion checks; the fleet ended all live/idle/
+  health-pass agreeing with GitHub. td-linux-2's build job was Lost once more (00:22:08Z, external
+  SIGTERM pattern) and exhausted its rerun cap, so the run completed failure — recorded honestly,
+  not a fleet fault. Counter persistence from 0.1.3 verified again on the 0.1.5 redeploy:
+  jobs_done seeded exactly from the ledger (td-linux 11/13/8, td-win 4/4) and sccache-state.json
+  written by the new probe loop.
+- Installer definitions bumped to 0.1.5 (scripts/installer). NSIS silent install to a scratch dir,
+  GUI launch, and uninstall verified on the 0.1.5 asset; MSI verified by msiexec /a extraction +
+  launch (built with light -sval for the remaining per-user ICE quirks; HKCU keypath and
+  RemoveFile/RemoveFolder cleanup are in the .wxs).
+- Release v0.1.5: tag pushed at 08ce6c3 only after CI green (run 47953166518; local gates on the
+  identical tree: fmt/clippy -D warnings clean, 32 tests). Release
+  https://github.com/LoopyLuci/AutoRunners/releases/tag/v0.1.5 carries NSIS setup (sha256 fd102e41...),
+  MSI (c14b3209...) and autorunners-v0.1.5-win-x64.zip (db05dd73...), all downloaded back and
+  SHA-256 verified identical to the local builds.
