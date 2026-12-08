@@ -48,6 +48,9 @@ pub struct Slot {
     pub desired: watch::Sender<Desired>,
     pub health_now: Notify,
     pub health_full: AtomicBool,
+    /// Set after `recovery.quarantine_after` consecutive infrastructure failures: the slot takes no jobs
+    /// until a resume (or manual health check) clears it.
+    pub infra_quarantine: AtomicBool,
     pub cpu_prev: Mutex<(i64, std::time::Instant)>,
     #[cfg(windows)]
     pub job: Mutex<Option<Arc<crate::win::Job>>>,
@@ -88,6 +91,16 @@ fn host_cpus() -> u32 {
             .map(|n| n.get() as u32)
             .unwrap_or(1)
     }
+}
+
+/// Consecutive-infra-failure counter. A job the supervisor itself stopped says nothing about the slot, so it is
+/// not counted. Returns the new count and whether the slot must now be quarantined (`quarantine_after` 0 = never).
+pub fn infra_streak(prev: u32, killed_by_us: bool, quarantine_after: u32) -> (u32, bool) {
+    if killed_by_us {
+        return (prev, false);
+    }
+    let n = prev + 1;
+    (n, quarantine_after > 0 && n >= quarantine_after)
 }
 
 impl Daemon {
@@ -232,6 +245,7 @@ impl Daemon {
                 desired: tx,
                 health_now: Notify::new(),
                 health_full: AtomicBool::new(true),
+                infra_quarantine: AtomicBool::new(false),
                 cpu_prev: Mutex::new((0, std::time::Instant::now())),
                 #[cfg(windows)]
                 job: Mutex::new(None),
@@ -291,6 +305,26 @@ impl Daemon {
         loop {
             if !self.wait_runnable(&s).await {
                 return;
+            }
+            if s.infra_quarantine.load(Ordering::SeqCst) {
+                let n = s.status.read().infra_failures_in_row;
+                self.ev(
+                    "health",
+                    "error",
+                    Some(&name),
+                    format!("{n} infrastructure failures in a row: slot quarantined until resumed"),
+                );
+                self.set(
+                    &s,
+                    SlotState::Quarantined,
+                    format!("{n} infrastructure failures in a row; resume to re-check it"),
+                );
+                let mut rx = s.desired.subscribe();
+                tokio::select! { _ = s.health_now.notified() => {}, _ = rx.changed() => {} }
+                s.infra_quarantine.store(false, Ordering::SeqCst);
+                s.status.write().infra_failures_in_row = 0;
+                s.health_full.store(true, Ordering::SeqCst);
+                continue;
             }
             let ctx = s.ctx.read().clone();
             let gen = *self.generation.borrow();
@@ -854,14 +888,16 @@ impl Daemon {
                     if first_time && v.is_infra() {
                         let q = cfg.recovery.quarantine_after;
                         if let Some(s) = self.slots.read().get(&rn) {
-                            let n = {
+                            let (n, quarantine) = {
                                 let mut st = s.status.write();
-                                st.infra_failures_in_row += 1;
-                                st.infra_failures_in_row
+                                let r = infra_streak(st.infra_failures_in_row, killed, q);
+                                st.infra_failures_in_row = r.0;
+                                r
                             };
-                            if !killed && n >= q {
+                            if quarantine {
                                 s.health_full.store(true, Ordering::SeqCst);
-                                self.ev("health", "error", Some(&rn), format!("{n} infrastructure failures in a row: forcing a full health check before the next job"));
+                                s.infra_quarantine.store(true, Ordering::SeqCst);
+                                self.ev("health", "error", Some(&rn), format!("{n} infrastructure failures in a row: quarantining the slot (resume to re-enable)"));
                             }
                         }
                     }
@@ -1021,5 +1057,24 @@ impl Daemon {
         std::fs::write(&tmp, format!("{head}{s}"))?;
         std::fs::rename(&tmp, &self.cfg_path)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod streak_tests {
+    use super::infra_streak;
+    #[test]
+    fn quarantines_after_n_consecutive_infra_failures() {
+        assert_eq!(infra_streak(0, false, 2), (1, false));
+        assert_eq!(infra_streak(1, false, 2), (2, true));
+        assert_eq!(infra_streak(2, false, 2), (3, true));
+    }
+    #[test]
+    fn supervisor_kills_do_not_count() {
+        assert_eq!(infra_streak(1, true, 2), (1, false));
+    }
+    #[test]
+    fn zero_disables_quarantine() {
+        assert_eq!(infra_streak(9, false, 0), (10, false));
     }
 }
