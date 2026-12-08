@@ -13,6 +13,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(test)]
 mod config_tests {
     use crate::config::*;
+    use std::collections::BTreeSet;
     fn sample() -> Config {
         Config::from_toml(include_str!("../../../config/autorunners.toml")).unwrap()
     }
@@ -136,5 +137,36 @@ slug=\"a/b\"
         let errs = c.validate(24).join(" | ");
         assert!(errs.contains("host.devplat_windows"), "{errs}");
         assert!(errs.contains("must be a full path"), "{errs}");
+    }
+    #[test]
+    fn fresh_runner_names_skip_stuck_registrations() {
+        let none = BTreeSet::new();
+        assert_eq!(
+            pick_runner_name("ar-h-smn-linux-1", &none),
+            "ar-h-smn-linux-1"
+        );
+        let mut stuck: BTreeSet<String> = ["ar-h-smn-linux-1".to_string()].into();
+        assert_eq!(
+            pick_runner_name("ar-h-smn-linux-1", &stuck),
+            "ar-h-smn-linux-1.r2"
+        );
+        stuck.insert("ar-h-smn-linux-1.r2".into());
+        assert_eq!(
+            pick_runner_name("ar-h-smn-linux-1", &stuck),
+            "ar-h-smn-linux-1.r3"
+        );
+    }
+    #[test]
+    fn fresh_names_map_back_to_their_slot() {
+        assert_eq!(slot_of_runner("ar-h-smn-linux-1.r3"), "ar-h-smn-linux-1");
+        assert_eq!(slot_of_runner("ar-h-smn-linux-1"), "ar-h-smn-linux-1");
+        assert_eq!(slot_of_runner("ar-h-pool.rx"), "ar-h-pool.rx");
+        assert_eq!(slot_of_runner("other-runner"), "other-runner");
+    }
+    #[test]
+    fn labels_follow_the_registered_name() {
+        let c = sample();
+        let (l, _) = c.pools[0].labels_for_name("h", "ar-h-x-1.r2");
+        assert!(l.contains(&"ar-h-x-1.r2".to_string()));
     }
 }

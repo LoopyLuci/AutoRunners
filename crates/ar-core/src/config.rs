@@ -232,7 +232,11 @@ impl Pool {
         format!("ar-{}-{}-{}", host.to_lowercase(), self.id, n)
     }
     pub fn labels_for(&self, host: &str, n: u32) -> (Vec<String>, bool) {
-        let name = self.runner_name(host, n);
+        self.labels_for_name(host, &self.runner_name(host, n))
+    }
+    /// Labels for a registration under `name`: the slot's own name, or a fresh one from [`pick_runner_name`].
+    pub fn labels_for_name(&self, host: &str, name: &str) -> (Vec<String>, bool) {
+        let name = name.to_string();
         match self.mode {
             Mode::Probe => (vec!["autorunners-probe".into(), name], true),
             Mode::Live => {
@@ -483,6 +487,29 @@ impl Config {
         }
         e
     }
+}
+
+/// The slot a registered runner name belongs to: `ar-h-pool-1` and the fresh-registration names
+/// `ar-h-pool-1.r2`, `.r3`, ... all belong to slot `ar-h-pool-1`.
+pub fn slot_of_runner(runner: &str) -> &str {
+    match runner.rsplit_once(".r") {
+        Some((slot, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => slot,
+        _ => runner,
+    }
+}
+
+/// The name a slot registers under. GitHub keeps a runner (and its session) whose listener was killed, and a
+/// runner it still thinks is busy cannot be deleted; registering the same name again with `--replace` then
+/// gets the same id and the same stuck session. So a name whose old registration could not be removed
+/// (`stuck`) is skipped and the slot registers under a fresh one: `<slot>`, then `<slot>.r2`, `.r3`, ...
+pub fn pick_runner_name(slot: &str, stuck: &BTreeSet<String>) -> String {
+    if !stuck.contains(slot) {
+        return slot.to_string();
+    }
+    (2u32..)
+        .map(|n| format!("{slot}.r{n}"))
+        .find(|c| !stuck.contains(c))
+        .unwrap()
 }
 
 /// CPU assignment for one slot: host logical CPUs (Windows) or VM vCPUs (WSL).

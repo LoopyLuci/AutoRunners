@@ -178,7 +178,7 @@ pub fn killed_by_us(
     done: Option<DateTime<Utc>>,
 ) -> bool {
     killed.iter().any(|k| {
-        k.runner == runner
+        k.runner == ar_core::config::slot_of_runner(runner)
             && k.job == job
             && done
                 .map(|d| (d - k.at).num_minutes().abs() < 30)
@@ -284,5 +284,17 @@ mod tests {
         assert!(!killed_by_us(&k, "r1", "build", late));
         assert!(!killed_by_us(&k, "r2", "build", soon));
         assert!(!killed_by_us(&k, "r1", "test", soon));
+    }
+    #[test]
+    fn supervisor_kill_matches_a_fresh_registration_name() {
+        let at = Utc::now();
+        let k = vec![Killed {
+            runner: "r1".into(),
+            job: "build".into(),
+            at,
+            why: "sleep".into(),
+        }];
+        assert!(killed_by_us(&k, "r1.r2", "build", Some(at)));
+        assert!(!killed_by_us(&k, "r2.r2", "build", Some(at)));
     }
 }

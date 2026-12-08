@@ -878,6 +878,7 @@ async fn win_health(ctx: &SlotCtx, full: bool) -> Vec<CheckResult> {
 // ---------------------------------------------------------------- configure (register with GitHub)
 pub async fn configure(
     ctx: &SlotCtx,
+    reg_name: &str,
     token: &str,
     labels: &[String],
     nodefault: bool,
@@ -894,7 +895,7 @@ pub async fn configure(
                     ctx.user(),
                     &ctx.dir(),
                     &ctx.url(),
-                    &ctx.plan.name,
+                    reg_name,
                     &l,
                     if nodefault { "1" } else { "0" },
                 ],
@@ -926,7 +927,7 @@ pub async fn configure(
                 "--url",
                 &ctx.pool.repo,
                 "--name",
-                &ctx.plan.name,
+                reg_name,
                 "--labels",
                 &l,
                 "--work",

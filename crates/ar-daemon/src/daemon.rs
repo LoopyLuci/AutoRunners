@@ -452,14 +452,17 @@ impl Daemon {
             }
             // 3. register (ephemeral: one job, then the registration is gone)
             self.set(&s, SlotState::Registering, "registering with GitHub");
-            let (labels, nodef) = ctx.pool.labels_for(&ctx.host, ctx.plan.n);
+            // Clear this slot's earlier registrations first; one GitHub cannot delete (still "busy") is skipped
+            // by registering under a fresh name, so the new listener never inherits its stuck session.
+            let reg_name = self.reserve_runner_name(&ctx).await;
+            let (labels, nodef) = ctx.pool.labels_for_name(&ctx.host, &reg_name);
             let rid = match self.gh.registration_token(&ctx.pool.repo).await {
                 Err(e) => {
                     self.backoff(&s, &mut backoff, format!("no registration token: {e}"))
                         .await;
                     continue;
                 }
-                Ok(tok) => match backend::configure(&ctx, &tok, &labels, nodef).await {
+                Ok(tok) => match backend::configure(&ctx, &reg_name, &tok, &labels, nodef).await {
                     Err(e) => {
                         self.ev(
                             "lifecycle",
@@ -660,6 +663,35 @@ impl Daemon {
         }
     }
 
+    /// Delete this slot's leftover registrations on GitHub and return the name to register under: the slot's
+    /// own name unless an old registration with it could not be deleted (see `pick_runner_name`).
+    async fn reserve_runner_name(&self, ctx: &SlotCtx) -> String {
+        let slot = ctx.plan.name.clone();
+        let mut stuck = std::collections::BTreeSet::new();
+        match self.gh.runners(&ctx.pool.repo).await {
+            Ok(list) => {
+                for r in list {
+                    let n = r["name"].as_str().unwrap_or("");
+                    if ar_core::config::slot_of_runner(n) != slot {
+                        continue;
+                    }
+                    let id = r["id"].as_u64().unwrap_or(0);
+                    if let Err(e) = self.gh.delete_runner(&ctx.pool.repo, id).await {
+                        self.ev("lifecycle", "warn", Some(&slot), format!("old registration {n} (id {id}) cannot be removed yet ({e}); registering under a fresh name"));
+                        stuck.insert(n.to_string());
+                    }
+                }
+            }
+            Err(e) => self.ev(
+                "lifecycle",
+                "warn",
+                Some(&slot),
+                format!("could not list runners to clear old registrations: {e}"),
+            ),
+        }
+        ar_core::config::pick_runner_name(&slot, &stuck)
+    }
+
     /// Runs the listener until its one job finishes (or we stop it). Returns false on an abnormal exit.
     async fn run_once(&self, s: &Arc<Slot>, ctx: &SlotCtx, gen: u64) -> bool {
         let name = ctx.plan.name.clone();
@@ -764,10 +796,24 @@ impl Daemon {
                 *s.job.lock() = None;
             }
             let rid = s.status.write().runner_id.take();
-            if let Some(id) = rid {
-                let _ = self.gh.delete_runner(&ctx.pool.repo, id).await;
-            }
-            self.ev("lifecycle", "warn", Some(&name), format!("GitHub still held the previous session for runner {}; unregistered it and registering again", rid.map(|i| i.to_string()).unwrap_or("?".into())));
+            let deleted = match rid {
+                Some(id) => match self.gh.delete_runner(&ctx.pool.repo, id).await {
+                    Ok(()) => "unregistered it".to_string(),
+                    Err(e) => format!(
+                        "could not unregister it ({e}); the next registration uses a fresh name"
+                    ),
+                },
+                None => "no id to unregister".to_string(),
+            };
+            self.ev(
+                "lifecycle",
+                "warn",
+                Some(&name),
+                format!(
+                    "GitHub still held the previous session for runner {}; {deleted}",
+                    rid.map(|i| i.to_string()).unwrap_or("?".into())
+                ),
+            );
             return true;
         }
         let killed = killed_why.is_some();
@@ -1026,7 +1072,7 @@ impl Daemon {
                     {
                         let mut l = self.jobs.list.lock();
                         if let Some(r) = l.iter_mut().rev().find(|r| {
-                            r.slot == rn
+                            r.slot == ar_core::config::slot_of_runner(&rn)
                                 && r.name == jn
                                 && (r.verdict.is_none() || r.run_id.is_none())
                         }) {
@@ -1046,7 +1092,8 @@ impl Daemon {
                     };
                     if first_time && v.is_infra() {
                         let q = cfg.recovery.quarantine_after;
-                        if let Some(s) = self.slots.read().get(&rn) {
+                        if let Some(s) = self.slots.read().get(ar_core::config::slot_of_runner(&rn))
+                        {
                             let (n, quarantine) = {
                                 let mut st = s.status.write();
                                 let r = infra_streak(st.infra_failures_in_row, killed, q);
