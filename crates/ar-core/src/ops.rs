@@ -40,7 +40,7 @@ pub fn ops() -> Vec<OpSpec> {
         OpSpec { name: "telemetry", title: "Telemetry", summary: "Live CPU, threads and RAM against the budget, WSL VM and sccache hit rates.", destructive: false, read_only: true, method: "GET", path: "/api/v1/telemetry", params: none() },
         OpSpec { name: "config_get", title: "Get config", summary: "The current configuration (repos, pools, budgets, recovery, interfaces).", destructive: false, read_only: true, method: "GET", path: "/api/v1/config", params: none() },
         OpSpec { name: "config_validate", title: "Validate config", summary: "Check a configuration against the thread/RAM budget and all rules without applying it.", destructive: false, read_only: true, method: "POST", path: "/api/v1/config/validate", params: obj(json!({"config": {"type": "object"}}), &["config"]) },
-        OpSpec { name: "config_set", title: "Replace config", summary: "Validate and apply a whole configuration. Removing a repo or pool requires confirm.", destructive: false, read_only: false, method: "PUT", path: "/api/v1/config", params: obj(json!({"config": {"type": "object"}, "confirm": confirm()}), &["config"]) },
+        OpSpec { name: "config_set", title: "Replace config", summary: "Validate and apply a whole configuration. Needs confirm: a replacement can drop repos, pools and limits.", destructive: true, read_only: false, method: "PUT", path: "/api/v1/config", params: obj(json!({"config": {"type": "object"}, "confirm": confirm()}), &["config"]) },
         OpSpec { name: "start", title: "Start", summary: "Start runner slots (all, or one pool). Each slot must pass its health check before it registers.", destructive: false, read_only: false, method: "POST", path: "/api/v1/start", params: obj(json!({"pool": pool_opt()}), &[]) },
         OpSpec { name: "pause", title: "Pause", summary: "Stop taking new jobs. With drain (default) a running job finishes first; otherwise it is stopped and re-run later.", destructive: false, read_only: false, method: "POST", path: "/api/v1/pause", params: obj(json!({"pool": pool_opt(), "drain": {"type": "boolean", "default": true}}), &[]) },
         OpSpec { name: "resume", title: "Resume", summary: "Resume paused or quarantined slots (they are health-checked again first).", destructive: false, read_only: false, method: "POST", path: "/api/v1/resume", params: obj(json!({"pool": pool_opt()}), &[]) },
@@ -63,6 +63,8 @@ pub fn ops() -> Vec<OpSpec> {
         OpSpec { name: "simulate_resume", title: "Simulate wake", summary: "Run the exact handler Windows calls after wake (slots re-checked and restarted).", destructive: false, read_only: false, method: "POST", path: "/api/v1/power/resume", params: obj(json!({"reason": {"type": "string"}}), &[]) },
         OpSpec { name: "interfaces", title: "Interfaces", summary: "Status of every interface: REST, SSE, CLI, MCP (stdio/HTTP), A2A, Agent Communication Protocol, Agent Client Protocol.", destructive: false, read_only: true, method: "GET", path: "/api/v1/interfaces", params: none() },
         OpSpec { name: "interfaces_set", title: "Change interfaces", summary: "Turn HTTP interfaces on or off (REST stays on for the GUI unless rest=false and confirm).", destructive: false, read_only: false, method: "PATCH", path: "/api/v1/interfaces", params: obj(json!({"mcp_http": {"type": "boolean"}, "a2a": {"type": "boolean"}, "acp_comm": {"type": "boolean"}, "rest": {"type": "boolean"}, "confirm": confirm()}), &[]) },
+        OpSpec { name: "fabric", title: "ComputeFabric", summary: "Whether AutoRunners is registered with the local ComputeFabric node as the `autorunners` service, and that service's state.", destructive: false, read_only: true, method: "GET", path: "/api/v1/fabric", params: none() },
+        OpSpec { name: "fabric_set", title: "Change ComputeFabric", summary: "Turn the optional ComputeFabric registration on or off and set the node's url, the token file, the node to pin to and the program to register.", destructive: false, read_only: false, method: "PATCH", path: "/api/v1/fabric", params: obj(json!({"enabled": {"type": "boolean"}, "url": {"type": "string"}, "token_file": {"type": "string"}, "node": {"type": "string"}, "program": {"type": "string"}}), &[]) },
         OpSpec { name: "token_rotate", title: "Rotate API token", summary: "Issue a new API token; every client must re-read it.", destructive: true, read_only: false, method: "POST", path: "/api/v1/token/rotate", params: obj(json!({"confirm": confirm()}), &["confirm"]) },
         OpSpec { name: "updates_check", title: "Check for updates", summary: "Compare the installed actions/runner and sccache with the latest releases.", destructive: false, read_only: true, method: "GET", path: "/api/v1/updates", params: none() },
         OpSpec { name: "update_runner", title: "Update runner version", summary: "Switch every slot to another actions/runner version (slots drain, then reinstall).", destructive: false, read_only: false, method: "POST", path: "/api/v1/updates/runner", params: obj(json!({"version": {"type": "string"}}), &["version"]) },
@@ -166,5 +168,10 @@ mod tests {
                 o.name
             );
         }
+    }
+    #[test]
+    fn config_set_is_destructive() {
+        assert!(check_confirm("config_set", &json!({"config": {}})).is_err());
+        assert!(check_confirm("config_set", &json!({"config": {}, "confirm": true})).is_ok());
     }
 }

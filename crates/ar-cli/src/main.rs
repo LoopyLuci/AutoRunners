@@ -100,6 +100,26 @@ fn human(op: &str, v: &Value) {
                 v["host"].as_str().unwrap_or("?"),
                 v["version"].as_str().unwrap_or("?")
             );
+            let f = &v["fabric"];
+            if f["enabled"].as_bool() == Some(true) {
+                println!(
+                    "computefabric: {} | service {} ({})",
+                    if f["reachable"].as_bool() == Some(true) {
+                        "reachable"
+                    } else {
+                        "unreachable"
+                    },
+                    if f["registered"].as_bool() == Some(true) {
+                        "registered"
+                    } else {
+                        "not registered"
+                    },
+                    f["service_state"]
+                        .as_str()
+                        .or(f["last_error"].as_str())
+                        .unwrap_or("-")
+                );
+            }
             let t = &v["telemetry"];
             println!("threads allocated {}/{} budget | runner CPU {:.1} threads | runner RAM {:.0} MB | host CPU {:.0}%", t["threads_allocated"], t["thread_budget"], t["runner_cpu_threads"].as_f64().unwrap_or(0.0), t["runner_mem_mb"].as_f64().unwrap_or(0.0), t["host_cpu_percent"].as_f64().unwrap_or(0.0));
             println!(

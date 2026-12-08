@@ -666,6 +666,8 @@ impl GuiApp {
             });
         });
         ui.add_space(10.0);
+        self.fabric_group(ui);
+        ui.add_space(10.0);
         ui.group(|ui| {
             ui.label(egui::RichText::new("Defaults").strong().size(15.0));
             ui.label(
@@ -684,6 +686,100 @@ impl GuiApp {
                 self.fetch_status_now();
                 self.fetch_secondary_now();
             }
+        });
+    }
+
+    /// Settings: the optional ComputeFabric registration (on/off, node url, token file) and where it stands.
+    fn fabric_group(&mut self, ui: &mut egui::Ui) {
+        let fab = self
+            .status
+            .as_ref()
+            .map(|s| s["fabric"].clone())
+            .unwrap_or(Value::Null);
+        if self.fabric_edit.is_none() && fab.is_object() {
+            self.fabric_edit = Some((api::txt(&fab["url"]), api::txt(&fab["token_file"])));
+        }
+        let enabled = fab["enabled"].as_bool() == Some(true);
+        ui.group(|ui| {
+            ui.label(egui::RichText::new("ComputeFabric").strong().size(15.0));
+            let mut on = enabled;
+            if ui
+                .checkbox(&mut on, "Register with the local ComputeFabric node")
+                .changed()
+            {
+                self.run_op(
+                    "ComputeFabric",
+                    "fabric_set",
+                    json!({"enabled": on}),
+                );
+            }
+            let mut apply = false;
+            if let Some((url, token)) = self.fabric_edit.as_mut() {
+                ui.horizontal(|ui| {
+                    ui.label("Node url:");
+                    ui.add(
+                        egui::TextEdit::singleline(url)
+                            .desired_width(340.0)
+                            .hint_text("http://127.0.0.1:7878"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Token file:");
+                    ui.add(
+                        egui::TextEdit::singleline(token)
+                            .desired_width(340.0)
+                            .hint_text("path to the node's API token (empty = none)"),
+                    );
+                });
+                apply = ui.button("Apply").clicked();
+            }
+            if apply {
+                if let Some((url, token)) = self.fabric_edit.clone() {
+                    self.run_op(
+                        "ComputeFabric",
+                        "fabric_set",
+                        json!({"url": url, "token_file": token}),
+                    );
+                }
+            }
+            if enabled {
+                let registered = fab["registered"].as_bool() == Some(true);
+                let reachable = fab["reachable"].as_bool() == Some(true);
+                ui.horizontal(|ui| {
+                    Self::chip(
+                        ui,
+                        "Node",
+                        if reachable { "reachable" } else { "unreachable" },
+                        if reachable { GREEN } else { AMBER },
+                    );
+                    Self::chip(
+                        ui,
+                        "Service",
+                        if registered { "registered" } else { "not registered" },
+                        if registered { GREEN } else { AMBER },
+                    );
+                    if registered {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "state: {}",
+                                api::txt(&fab["service_state"])
+                            ))
+                            .color(MUTED),
+                        );
+                    }
+                });
+                let err = api::txt(&fab["last_error"]);
+                if !err.is_empty() {
+                    ui.label(egui::RichText::new(err).small().color(AMBER));
+                }
+            }
+            ui.label(
+                egui::RichText::new(
+                    "Registers AutoRunners as the process service `autorunners` (stopped; the node never starts a second copy). The program must be listed in the node's worker.programs before the service can be started.",
+                )
+                .small()
+                .color(MUTED),
+            );
         });
     }
 

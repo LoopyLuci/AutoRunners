@@ -263,6 +263,7 @@ name = "ar-core"
 version = "0.1.5"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chrono",
  "futures-util",
  "regex",
@@ -282,6 +283,7 @@ dependencies = [
  "anyhow",
  "ar-core",
  "async-stream",
+ "async-trait",
  "axum",
  "chrono",
  "futures-util",
@@ -293,6 +295,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sysinfo",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "toml",

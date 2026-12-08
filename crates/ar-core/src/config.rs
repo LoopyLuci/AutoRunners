@@ -12,6 +12,8 @@ pub struct Config {
     pub health: Health,
     #[serde(default)]
     pub interfaces: Interfaces,
+    #[serde(default, skip_serializing_if = "Fabric::is_default")]
+    pub fabric: Fabric,
     #[serde(default, rename = "repo")]
     pub repos: Vec<Repo>,
     #[serde(default, rename = "pool")]
@@ -26,6 +28,12 @@ pub struct Host {
     pub runner_version: String,
     #[serde(default = "d_gh")]
     pub gh: String,
+    /// The `devplat` executable used by DevPlat pools on Windows (full path on this machine).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devplat_windows: Option<String>,
+    /// The `devplat` executable used by DevPlat pools in WSL (full path inside the distro).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devplat_wsl: Option<String>,
 }
 fn d_gh() -> String {
     "gh".into()
@@ -107,12 +115,80 @@ impl Default for Interfaces {
     }
 }
 
+/// Optional registration with a local ComputeFabric node (`cfd`) as a process service named `autorunners`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Fabric {
+    pub enabled: bool,
+    /// The node's API address, such as http://127.0.0.1:7878.
+    pub url: String,
+    /// A file holding an API token for the node (read on every call, never logged). Empty: no token is sent.
+    pub token_file: String,
+    /// Pin the service to this node (a node id or name). Empty: the node you registered with chooses.
+    pub node: String,
+    /// The program to register. Empty: this daemon's own executable. It must be listed in the node's `worker.programs`.
+    pub program: String,
+}
+impl Fabric {
+    pub fn is_default(&self) -> bool {
+        *self == Fabric::default()
+    }
+    /// Problems that stop a registration from working. A disabled section is never a problem.
+    pub fn problems(&self) -> Vec<String> {
+        let mut e = Vec::new();
+        if self.enabled && !(self.url.starts_with("http://") || self.url.starts_with("https://")) {
+            e.push("fabric.url must start with http:// or https://".into());
+        }
+        e
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Repo {
-    /// owner/name
+    /// GitHub: owner/name. DevPlat: any short id for this forge (used in pool config, logs and the job list).
     pub slug: String,
     #[serde(default = "d_true")]
     pub enabled: bool,
+    /// Which forge hosts this repo. GitHub when omitted.
+    #[serde(default)]
+    pub forge: ForgeKind,
+    /// DevPlat only: the server's address, such as https://devplat.example.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// DevPlat only: a file holding the runner pool's credential (read by the `devplat` runner, never logged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_file: Option<String>,
+    /// DevPlat only: the name of the runner pool on the DevPlat server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ForgeKind {
+    #[default]
+    Github,
+    Devplat,
+}
+impl Repo {
+    pub fn github(slug: &str) -> Self {
+        Self {
+            slug: slug.into(),
+            enabled: true,
+            forge: ForgeKind::Github,
+            url: None,
+            credential_file: None,
+            pool: None,
+        }
+    }
+}
+
+/// Names a DevPlat pool or label may have (mirrors the server's rule).
+pub fn devplat_name_ok(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 40
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 fn d_true() -> bool {
     true
@@ -186,7 +262,11 @@ impl Pool {
         format!("ar-{}-{}-{}", host.to_lowercase(), self.id, n)
     }
     pub fn labels_for(&self, host: &str, n: u32) -> (Vec<String>, bool) {
-        let name = self.runner_name(host, n);
+        self.labels_for_name(host, &self.runner_name(host, n))
+    }
+    /// Labels for a registration under `name`: the slot's own name, or a fresh one from [`pick_runner_name`].
+    pub fn labels_for_name(&self, host: &str, name: &str) -> (Vec<String>, bool) {
+        let name = name.to_string();
         match self.mode {
             Mode::Probe => (vec!["autorunners-probe".into(), name], true),
             Mode::Live => {
@@ -226,6 +306,12 @@ impl Config {
     pub fn repo_enabled(&self, slug: &str) -> bool {
         self.repos.iter().any(|r| r.slug == slug && r.enabled)
     }
+    pub fn repo(&self, slug: &str) -> Option<&Repo> {
+        self.repos.iter().find(|r| r.slug == slug)
+    }
+    pub fn forge_of(&self, slug: &str) -> ForgeKind {
+        self.repo(slug).map(|r| r.forge).unwrap_or_default()
+    }
     pub fn pool(&self, id: &str) -> Option<&Pool> {
         self.pools.iter().find(|p| p.id == id)
     }
@@ -250,6 +336,7 @@ impl Config {
                 self.budget.max_memory_mb
             ));
         }
+        e.extend(self.fabric.problems());
         let mut ids = BTreeSet::new();
         let mut roots = BTreeSet::new();
         let mut ports: BTreeSet<(String, u32, u32)> = BTreeSet::new();
@@ -257,8 +344,60 @@ impl Config {
         let mut wsl: BTreeMap<String, (u32, u64)> = BTreeMap::new();
         let re = regex::Regex::new(r"^[a-z0-9][a-z0-9-]{0,23}$").unwrap();
         for r in &self.repos {
-            if r.slug.split('/').count() != 2 || r.slug.contains(' ') {
-                e.push(format!("repo '{}' must be owner/name", r.slug));
+            match r.forge {
+                ForgeKind::Github => {
+                    if r.slug.split('/').count() != 2 || r.slug.contains(' ') {
+                        e.push(format!("repo '{}' must be owner/name", r.slug));
+                    }
+                }
+                ForgeKind::Devplat => {
+                    if r.slug.is_empty() || r.slug.contains(' ') {
+                        e.push(format!(
+                            "devplat repo '{}': slug must be a short id without spaces",
+                            r.slug
+                        ));
+                    }
+                    match r.url.as_deref() {
+                        Some(u) if u.starts_with("http://") || u.starts_with("https://") => {}
+                        _ => e.push(format!(
+                            "devplat repo '{}': url must start with http:// or https://",
+                            r.slug
+                        )),
+                    }
+                    match r.credential_file.as_deref() {
+                        Some(f) if !f.trim().is_empty() => {}
+                        _ => e.push(format!(
+                            "devplat repo '{}': credential_file is required",
+                            r.slug
+                        )),
+                    }
+                    match r.pool.as_deref() {
+                        Some(p) if devplat_name_ok(p) => {}
+                        _ => e.push(format!("devplat repo '{}': pool must be the DevPlat pool name (letters, digits, '-', '_', '.')", r.slug)),
+                    }
+                }
+            }
+        }
+        for (field, v, win) in [
+            ("host.devplat_windows", &self.host.devplat_windows, true),
+            ("host.devplat_wsl", &self.host.devplat_wsl, false),
+        ] {
+            if let Some(path) = v {
+                let ok = if win {
+                    path.len() > 3 && (path.as_bytes()[1] == b':' || path.starts_with("\\\\"))
+                } else {
+                    path.starts_with('/')
+                };
+                if !ok {
+                    e.push(format!(
+                        "{field} must be a full path ({})",
+                        if win {
+                            r"like C:\tools\devplat.exe"
+                        } else {
+                            "like /usr/local/bin/devplat"
+                        }
+                    ));
+                }
             }
         }
         for p in &self.pools {
@@ -326,6 +465,18 @@ impl Config {
             if !self.repo_enabled(&p.repo) {
                 continue;
             }
+            if self.forge_of(&p.repo) == ForgeKind::Devplat && p.enabled && p.count > 0 {
+                let (field, set) = match p.platform {
+                    Platform::Windows => ("host.devplat_windows", &self.host.devplat_windows),
+                    Platform::Wsl => ("host.devplat_wsl", &self.host.devplat_wsl),
+                };
+                if set.is_none() {
+                    e.push(format!(
+                        "pool '{}': DevPlat pools need {field} (the devplat executable)",
+                        p.id
+                    ));
+                }
+            }
             match p.platform {
                 Platform::Windows => win_threads += p.total_threads(),
                 Platform::Wsl => {
@@ -367,6 +518,29 @@ impl Config {
         }
         e
     }
+}
+
+/// The slot a registered runner name belongs to: `ar-h-pool-1` and the fresh-registration names
+/// `ar-h-pool-1.r2`, `.r3`, ... all belong to slot `ar-h-pool-1`.
+pub fn slot_of_runner(runner: &str) -> &str {
+    match runner.rsplit_once(".r") {
+        Some((slot, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => slot,
+        _ => runner,
+    }
+}
+
+/// The name a slot registers under. GitHub keeps a runner (and its session) whose listener was killed, and a
+/// runner it still thinks is busy cannot be deleted; registering the same name again with `--replace` then
+/// gets the same id and the same stuck session. So a name whose old registration could not be removed
+/// (`stuck`) is skipped and the slot registers under a fresh one: `<slot>`, then `<slot>.r2`, `.r3`, ...
+pub fn pick_runner_name(slot: &str, stuck: &BTreeSet<String>) -> String {
+    if !stuck.contains(slot) {
+        return slot.to_string();
+    }
+    (2u32..)
+        .map(|n| format!("{slot}.r{n}"))
+        .find(|c| !stuck.contains(c))
+        .unwrap()
 }
 
 /// CPU assignment for one slot: host logical CPUs (Windows) or VM vCPUs (WSL).

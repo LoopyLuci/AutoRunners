@@ -156,4 +156,25 @@ pub struct Status {
     pub config_problems: Vec<String>,
     pub pending_reruns: Vec<serde_json::Value>,
     pub last_power_event: Option<Event>,
+    #[serde(default)]
+    pub fabric: FabricStatus,
+}
+
+/// Where the optional ComputeFabric registration stands.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct FabricStatus {
+    pub enabled: bool,
+    pub url: String,
+    pub token_file: String,
+    /// The `autorunners` service exists on the node.
+    pub registered: bool,
+    /// The service's id on the node.
+    pub service_id: Option<String>,
+    /// The service's state as the node reports it (running, stopped, ...).
+    pub service_state: Option<String>,
+    /// The node answered the last call.
+    pub reachable: bool,
+    pub last_ok: Option<DateTime<Utc>>,
+    pub last_checked: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
 }

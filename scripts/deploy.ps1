@@ -10,8 +10,9 @@ New-Item -ItemType Directory $dst -Force | Out-Null
 $p = Get-Process autorunnersd -ErrorAction SilentlyContinue
 if ($p) { $p | Stop-Process -Force; $p | % { $_.WaitForExit(15000) | Out-Null } }
 Start-Sleep 2
-Copy-Item target\release\autorunnersd.exe, target\release\autorunners.exe $dst -Force
-$guiCandidates = @('target\release\autorunners-gui.exe', 'apps\desktop\src-tauri\target\release\autorunners-gui.exe')
+$rel = if ($env:CARGO_TARGET_DIR) { Join-Path $env:CARGO_TARGET_DIR 'release' } else { 'target\release' }
+Copy-Item (Join-Path $rel 'autorunnersd.exe'), (Join-Path $rel 'autorunners.exe') $dst -Force
+$guiCandidates = @((Join-Path $rel 'autorunners-gui.exe'), 'target\release\autorunners-gui.exe', 'apps\desktop\src-tauri\target\release\autorunners-gui.exe')
 if ($env:CARGO_TARGET_DIR) { $guiCandidates += Join-Path $env:CARGO_TARGET_DIR 'release\autorunners-gui.exe' }
 $gui = $guiCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if ($gui) { Copy-Item $gui $dst -Force }

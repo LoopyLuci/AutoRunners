@@ -3,7 +3,8 @@
 #   slot.sh prepare <user> <slotdir> <runner-tgz>      (reads the slot .env on stdin)
 #   slot.sh health  <user> <slotdir> <threads> <full:0|1> <sccache:0|1> <min_free_gb>
 #   slot.sh config  <user> <slotdir> <url> <name> <labels> <nodefault:0|1>   (reads the registration token on stdin)
-#   slot.sh run     <unit> <user> <slotdir> <cpus> <mem_mb> <swap_mb>
+#   slot.sh run     <unit> <user> <slotdir> <cpus> <mem_mb> <swap_mb> [command args...]   (default command: ./run.sh)
+#   (prepare takes "-" instead of <runner-tgz> for DevPlat slots, which have no GitHub runner package)
 #   slot.sh stop    <unit>
 #   slot.sh stats   <unit...>           -> "<unit> <memory.current bytes> <cpu usage_usec> <active>"
 #   slot.sh sccache-stats <user> <sccache_dir> <port>
@@ -14,7 +15,7 @@ case "$cmd" in
 prepare)
   U=$1 D=$2 PKG=$3
   mkdir -p "$D"; chown "$U:$U" "$D"
-  if [ ! -x "$D/run.sh" ]; then as "$U" tar xzf "$PKG" -C "$D" || { echo "extract failed"; exit 2; }; fi
+  if [ "$PKG" != "-" ] && [ ! -x "$D/run.sh" ]; then as "$U" tar xzf "$PKG" -C "$D" || { echo "extract failed"; exit 2; }; fi
   # Ephemeral slot: nothing from a previous job survives.
   rm -rf "$D/_work" "$D/_tmp" "$D/.runner" "$D/.credentials" "$D/.credentials_rsaparams" "$D/.runner_migrated" "$D/.credentials_migrated"
   find "$D/_diag" -type f -mtime +3 -delete 2>/dev/null || true
@@ -70,13 +71,14 @@ config)
     --url "$URL" --name "$NAME" --labels "$LABELS" --work _work "${extra[@]}" 2>&1 | grep -v -i token
   [ -f "$D/.runner" ] && { echo "agentId=$(grep -o '"agentId": *[0-9]*' "$D/.runner" | tr -dc 0-9)"; exit 0; } || exit 3 ;;
 run)
-  UNIT=$1 U=$2 D=$3 CPUS=$4 MEM=$5 SWAP=$6
+  UNIT=$1 U=$2 D=$3 CPUS=$4 MEM=$5 SWAP=$6; shift 6
   systemctl stop "$UNIT.scope" >/dev/null 2>&1 || true
   cd "$D" && exec systemd-run --scope --quiet --collect --unit="$UNIT" -p MemoryMax="${MEM}M" -p MemorySwapMax="${SWAP}M" -p CPUWeight=60 \
     runuser -u "$U" -- taskset -c "$CPUS" bash -c 'set -a; . ./.env; set +a
       # Per-slot cache server, started inside the scope so CPU and memory limits apply to its compiles; cwd is a dir that is never deleted.
       if [ -n "${RUSTC_WRAPPER:-}" ]; then (cd "$SCCACHE_DIR" && "$RUSTC_WRAPPER" --start-server >/dev/null 2>&1) || echo "sccache server did not start"; fi
-      exec ./run.sh' ;;
+      if [ $# -gt 0 ]; then exec "$@"; fi
+      exec ./run.sh' slot-run "$@" ;;
 stop)
   systemctl stop "$1.scope" >/dev/null 2>&1; systemctl reset-failed "$1.scope" >/dev/null 2>&1; echo stopped ;;
 stats)

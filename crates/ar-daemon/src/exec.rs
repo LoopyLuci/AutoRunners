@@ -270,8 +270,8 @@ pub async fn execute(d: &D, op: &str, p: Value) -> R {
                 .await
                 .map_err(|x| format!("cannot read {slug} on GitHub: {x}"))?;
             c.repos.push(Repo {
-                slug: slug.clone(),
                 enabled: b(&p, "enabled").unwrap_or(true),
+                ..Repo::github(&slug)
             });
             apply(d, c, &format!("repo {slug} added"))
         }
@@ -414,6 +414,26 @@ pub async fn execute(d: &D, op: &str, p: Value) -> R {
             }
             apply(d, c, "interfaces changed")
         }
+        "fabric" => Ok(serde_json::to_value(d.fabric.snapshot(&d.cfg.read().fabric)).unwrap()),
+        "fabric_set" => {
+            let mut c = d.cfg.read().clone();
+            if let Some(v) = b(&p, "enabled") {
+                c.fabric.enabled = v;
+            }
+            for (k, f) in [
+                ("url", &mut c.fabric.url),
+                ("token_file", &mut c.fabric.token_file),
+                ("node", &mut c.fabric.node),
+                ("program", &mut c.fabric.program),
+            ] {
+                if let Some(v) = s(&p, k) {
+                    *f = v.trim().to_string();
+                }
+            }
+            let r = apply(d, c, "fabric changed")?;
+            d.fabric.wake.notify_one();
+            Ok(r)
+        }
         "token_rotate" => {
             let t = crate::new_token();
             std::fs::write(ar_core::client::token_path(), &t).map_err(e)?;
@@ -473,6 +493,7 @@ pub async fn execute(d: &D, op: &str, p: Value) -> R {
                 host: cfg.host.name.clone(),
                 runner_version: cfg.host.runner_version.clone(),
                 min_free_gb: cfg.health.min_free_disk_gb,
+                devplat: crate::backend::DevplatCtx::for_pool(&cfg, &pl),
             };
             d.ev("lifecycle", "info", None, format!("provisioning pool {id}"));
             let out = crate::backend::provision(&ctx, &d.gh).await.map_err(|x| {
@@ -546,14 +567,17 @@ pub async fn unregister(d: &D, repo: &str, also: &[String], only: Option<&str>) 
 }
 
 async fn rerun_infra(d: &D, repo: &str, id: u64, dry: bool) -> R {
-    let run = d.gh.run(repo, id).await.map_err(e)?;
-    if run["status"].as_str() != Some("completed") {
+    let cfg = d.cfg.read().clone();
+    let forge = d.forge_for(&cfg, repo);
+    let jobs = forge.list_jobs(repo, id).await.map_err(e)?;
+    if jobs
+        .iter()
+        .any(|j| j["status"].as_str().is_some_and(|s| s != "completed"))
+    {
         return Err(format!(
-            "run {id} is still {}; it can be re-run when it completes",
-            run["status"].as_str().unwrap_or("?")
+            "run {id} is still running; it can be re-run when it completes"
         ));
     }
-    let jobs = d.gh.jobs(repo, id).await.map_err(e)?;
     let mut verdicts = vec![];
     let mut infra = vec![];
     let mut failed_total = 0;
@@ -565,23 +589,16 @@ async fn rerun_infra(d: &D, repo: &str, id: u64, dry: bool) -> R {
     }) {
         failed_total += 1;
         let jid = j["id"].as_u64().unwrap_or(0);
-        let mut f = ar_core::classify::JobFacts {
-            conclusion: j["conclusion"].as_str().map(String::from),
-            ..Default::default()
-        };
-        f.steps = j["steps"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .map(|s| ar_core::classify::StepInfo {
-                        name: s["name"].as_str().unwrap_or("").into(),
-                        conclusion: s["conclusion"].as_str().map(String::from),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        f.annotations = d.gh.annotations(repo, jid).await;
-        f.log = d.gh.job_log(repo, jid).await;
+        let done = j["completed_at"]
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|t| t.with_timezone(&chrono::Utc));
+        let killed = d.was_killed_by_us(
+            j["runner_name"].as_str().unwrap_or(""),
+            j["name"].as_str().unwrap_or(""),
+            done,
+        );
+        let f = forge.job_facts(repo, j, killed).await;
         let v = ar_core::classify::classify(&f);
         if v.is_infra() {
             infra.push(jid);
@@ -595,15 +612,22 @@ async fn rerun_infra(d: &D, repo: &str, id: u64, dry: bool) -> R {
             json!({"run_id": id, "dry_run": dry, "verdicts": verdicts, "rerun": false, "note": if infra.is_empty() { "no infrastructure failures: nothing to re-run" } else { "dry run" }}),
         );
     }
-    if infra.len() == failed_total {
-        d.gh.rerun_failed(repo, id).await.map_err(e)?;
-    } else {
-        d.gh.api(
-            "POST",
-            &format!("repos/{repo}/actions/jobs/{}/rerun", infra[0]),
-        )
-        .await
-        .map_err(e)?;
+    if !forge.can_rerun() {
+        return Err(format!(
+            "{} infra failure(s) in run {id}: this forge requeues them itself (nothing to re-run from AutoRunners)",
+            infra.len()
+        ));
+    }
+    match ar_core::classify::rerun_plan(&infra, failed_total) {
+        ar_core::classify::RerunPlan::WholeRun => {
+            forge.rerun_failed(repo, id).await.map_err(e)?;
+        }
+        ar_core::classify::RerunPlan::Jobs(ids) => {
+            for jid in &ids {
+                forge.rerun_job(repo, *jid).await.map_err(e)?;
+            }
+        }
+        ar_core::classify::RerunPlan::Nothing => {}
     }
     d.ev(
         "recovery",
@@ -611,11 +635,7 @@ async fn rerun_infra(d: &D, repo: &str, id: u64, dry: bool) -> R {
         None,
         format!(
             "{repo} run {id}: manual infra re-run of {} job(s)",
-            if infra.len() == failed_total {
-                infra.len()
-            } else {
-                1
-            }
+            infra.len()
         ),
     );
     Ok(json!({"run_id": id, "verdicts": verdicts, "rerun": true}))
@@ -656,4 +676,44 @@ fn remember_paused(d: &crate::daemon::Daemon, pool: Option<&str>, paused: bool) 
     }
     let body: Vec<String> = pools.into_iter().collect();
     let _ = std::fs::write(d.data.join("paused-pools"), body.join("\n"));
+}
+
+#[cfg(test)]
+mod tests {
+    /// Operation names that have a match arm in `execute`.
+    fn dispatch_arms() -> std::collections::BTreeSet<String> {
+        let src = include_str!("exec.rs").replace(
+            "
+", "
+",
+        );
+        let start = src.find("pub async fn execute").unwrap();
+        let body = &src[start..];
+        let end = body.find("\n}\n").unwrap();
+        let mut out = std::collections::BTreeSet::new();
+        for line in body[..end].lines() {
+            // arms of the top-level `match op` sit at exactly 8 spaces
+            if !line.starts_with("        \"") || !line.contains("=>") {
+                continue;
+            }
+            let head = line.split("=>").next().unwrap();
+            for t in head.split('|') {
+                out.insert(t.trim().trim_matches('"').to_string());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_op_has_a_dispatch_arm_and_vice_versa() {
+        let arms = dispatch_arms();
+        let ops: std::collections::BTreeSet<String> = ar_core::ops::ops()
+            .iter()
+            .map(|o| o.name.to_string())
+            .collect();
+        let no_arm: Vec<_> = ops.difference(&arms).collect();
+        let no_spec: Vec<_> = arms.difference(&ops).collect();
+        assert!(no_arm.is_empty(), "ops without a dispatch arm: {no_arm:?}");
+        assert!(no_spec.is_empty(), "arms without an OpSpec: {no_spec:?}");
+    }
 }

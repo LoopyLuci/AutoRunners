@@ -28,7 +28,7 @@ smoke, recovery and interface suites passed (see `docs/PROGRESS.md`).
 
 | Crate | Binary | What it is |
 | --- | --- | --- |
-| `crates/ar-core` | — | Config + validation, the operations registry (32 ops), failure classification, API client, MCP tool mapping |
+| `crates/ar-core` | — | Config + validation, the operations registry (34 ops), failure classification, API client, MCP tool mapping |
 | `crates/ar-daemon` | `autorunnersd.exe` | The supervisor service: slot lifecycle, health gates, job tracking, recovery scans, sleep/wake handling, HTTP interfaces |
 | `crates/ar-cli` | `autorunners.exe` | CLI for every operation (`--json` output), MCP stdio server (`autorunners mcp`), Agent Client Protocol agent (`autorunners acp`) |
 | `apps/desktop/autorunners-gui` | `autorunners-gui.exe` | Native egui desktop GUI (no webview): fleet dashboard + diagnostics, pools, jobs, events, operations, interfaces, settings and config against the local service |
@@ -39,6 +39,85 @@ daily-rolling daemon log plus one log per slot under `logs\slots\`. The config f
 is `config\autorunners.toml` in this repo by default (override with
 `AUTORUNNERS_CONFIG` or `autorunnersd --config <path>`; a `config-path` file in the
 data dir takes precedence over the default).
+
+## ComputeFabric
+
+AutoRunners can register itself with the local ComputeFabric node (`cfd`) as a process service named `autorunners`.
+It is off by default and changes nothing about how runners work.
+
+```toml
+[fabric]
+enabled = false
+url = "http://127.0.0.1:7878"            # the node's API
+token_file = 'C:\ProgramData\AutoRunners\cf.token'   # optional; read on every call, never logged
+# node = "workstation"                    # optional: pin the service to this node
+# program = 'C:	oolsutorunnersd.exe'   # optional: defaults to this daemon's own executable
+```
+
+When enabled the daemon calls `services.create {spec, start: false}` once (it lists the node's services first and
+skips the call when `autorunners` already exists), then re-reads the service every minute (every 30 s while the node
+cannot be reached) and reports it. The service is created **stopped**: starting it would run a second daemon next to
+this one. Its spec is `runtime.process` with the daemon's executable and `--config <this config>`, restart
+`on_failure`, port and TCP health probe on the `interfaces.bind` port.
+
+The program must be listed in the node's `worker.programs` (or `worker.exec_allow`) before the node will start the
+service; registration itself does not need that.
+
+Status: `autorunners status` shows a `computefabric:` line, `autorunners fabric` (or the `fabric` op over REST, MCP and
+A2A) returns the full record (`registered`, `service_state`, `reachable`, `last_ok`, `last_error`), and the same appears
+as `fabric` in `status`. The GUI's **Settings** page has the on/off control, node url and token file. `fabric_set`
+changes them (`enabled`, `url`, `token_file`, `node`, `program`) and takes effect at once.
+
+## Forges: GitHub and DevPlat
+
+Each `[[repo]]` lives on one forge: `forge = "github"` (the default; runners register through the `gh` login) or
+`forge = "devplat"`. A pool belongs to a repo and follows its forge. Slots, health gates, the thread/RAM budget (job
+object or systemd scope), sleep/wake handling, slot logs and the job list work the same on both.
+
+A DevPlat slot never registers anywhere. Its life is one ephemeral job: clean, health check, then
+
+    devplat runner --claim --server <url> --pool <pool> --credential-file <file> --name <slot> [--labels <pool labels>] --once
+
+The runner claims one job of the DevPlat runner pool with the pool credential, runs it and reports the result.
+If nothing is waiting it ends at once and the slot asks again a few seconds later. Failures are read back from
+DevPlat's REST API (`GET /api/v1/pools/<pool>/jobs`) and classified by the same classifier as GitHub jobs: the
+runner's finish `reason` (`infra` or `real`) decides, a job AutoRunners itself stopped (sleep, pause, shutdown)
+counts as infrastructure, and a real failure is never re-run. DevPlat requeues infrastructure failures itself
+(its `ci_infra_retries` setting), so AutoRunners does not call a re-run for DevPlat jobs.
+
+```toml
+[host]
+name = "workstation"
+runner_version = "2.338.2"
+devplat_windows = 'C:\tools\devplat.exe'      # full path of the devplat executable for Windows pools
+devplat_wsl = "/usr/local/bin/devplat"        # ... and inside the WSL distro for WSL pools
+
+[[repo]]
+slug = "devplat-main"                         # any short id; used in pool config, logs and the job list
+forge = "devplat"
+url = "https://devplat.example"
+credential_file = 'C:\ProgramData\AutoRunners\devplat-farm.cred'   # holds the pool credential; never logged
+pool = "farm"                                 # the runner pool's name on the DevPlat server
+
+[[pool]]
+id = "dp-win"
+repo = "devplat-main"
+platform = "windows"
+mode = "live"
+count = 2
+threads_per_runner = 4
+memory_mb_per_runner = 4096
+root = 'C:\ar\dp-win'
+labels = ["windows"]                          # must be labels the DevPlat pool has; omit for all of its labels
+sccache = false
+```
+
+Create the pool on the DevPlat side with `devplat admin pool create farm --labels windows,linux` (the credential is
+printed once; put it in the file). A pipeline job asks for the pool with `runner: pool:farm`. For WSL pools the
+credential file may be a Windows path; it is passed to the runner as `/mnt/<drive>/...`. After updating AutoRunners,
+reinstall the WSL helper script (`provision`, or restart the service) so `slot.sh` supports DevPlat slots.
+GitHub-only operations (`github_runners`, `unregister_stale`, `provision`'s runner download) do not apply to DevPlat
+repos. DevPlat's own job list is the source of truth when a stopped job's runner goes silent: DevPlat requeues it.
 
 ## Interfaces
 

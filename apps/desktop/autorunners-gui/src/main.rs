@@ -138,6 +138,8 @@ pub struct GuiApp {
     rerun_result: Option<String>,
     stop_pool: String,
     mode_sel: BTreeMap<String, String>,
+    /// The ComputeFabric url and token file being edited; filled from the daemon's status the first time it arrives.
+    fabric_edit: Option<(String, String)>,
 }
 
 fn apply_theme(ctx: &egui::Context, theme: Theme) {
@@ -215,6 +217,7 @@ impl GuiApp {
             rerun_result: None,
             stop_pool: String::new(),
             mode_sel: BTreeMap::new(),
+            fabric_edit: None,
         };
         app.fetch_status_now();
         app.fetch_secondary_now();

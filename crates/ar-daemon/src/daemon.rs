@@ -48,6 +48,9 @@ pub struct Slot {
     pub desired: watch::Sender<Desired>,
     pub health_now: Notify,
     pub health_full: AtomicBool,
+    /// Set after `recovery.quarantine_after` consecutive infrastructure failures: the slot takes no jobs
+    /// until a resume (or manual health check) clears it.
+    pub infra_quarantine: AtomicBool,
     pub cpu_prev: Mutex<(i64, std::time::Instant)>,
     #[cfg(windows)]
     pub job: Mutex<Option<Arc<crate::win::Job>>>,
@@ -73,6 +76,7 @@ pub struct Daemon {
     pub host_cpus: u32,
     pub tele_tx: tokio::sync::broadcast::Sender<Telemetry>,
     pub sccache: RwLock<BTreeMap<String, SccacheStats>>,
+    pub fabric: crate::fabric::Fabric,
 }
 
 pub type D = Arc<Daemon>;
@@ -90,7 +94,42 @@ fn host_cpus() -> u32 {
     }
 }
 
+/// Consecutive-infra-failure counter. A job the supervisor itself stopped says nothing about the slot, so it is
+/// not counted. Returns the new count and whether the slot must now be quarantined (`quarantine_after` 0 = never).
+pub fn infra_streak(prev: u32, killed_by_us: bool, quarantine_after: u32) -> (u32, bool) {
+    if killed_by_us {
+        return (prev, false);
+    }
+    let n = prev + 1;
+    (n, quarantine_after > 0 && n >= quarantine_after)
+}
+
 impl Daemon {
+    /// The forge a repo lives on. GitHub goes through the `gh` CLI; DevPlat through its REST API.
+    pub fn forge_for(&self, cfg: &Config, repo: &str) -> Arc<dyn ar_core::forge::Forge> {
+        match cfg.repo(repo) {
+            Some(r) if r.forge == ar_core::config::ForgeKind::Devplat => {
+                Arc::new(crate::devplat::DevplatForge::new(
+                    r.url.as_deref().unwrap_or(""),
+                    r.pool.as_deref().unwrap_or(""),
+                    r.credential_file.as_deref().unwrap_or(""),
+                ))
+            }
+            _ => Arc::new(crate::github::GithubForge(self.gh.clone())),
+        }
+    }
+
+    /// Did AutoRunners itself stop this job (sleep, pause, shutdown)? Matches the supervisor-kill ledger on
+    /// runner + job name within 30 minutes of the job's completion. Shared by the scan and the manual re-run.
+    pub fn was_killed_by_us(
+        &self,
+        runner: &str,
+        job: &str,
+        done: Option<chrono::DateTime<Utc>>,
+    ) -> bool {
+        crate::store::killed_by_us(&self.ledger.l.lock().killed, runner, job, done)
+    }
+
     pub fn new(cfg: Config, cfg_path: PathBuf, data: PathBuf, token: String) -> D {
         let gh = Gh::new(&cfg.host.gh);
         let (gtx, _) = watch::channel(0);
@@ -121,6 +160,7 @@ impl Daemon {
             host_cpus: host_cpus(),
             tele_tx: ttx,
             sccache: RwLock::new(sccache_seed),
+            fabric: Default::default(),
         })
     }
 
@@ -145,6 +185,7 @@ impl Daemon {
             host: cfg.host.name.clone(),
             runner_version: cfg.host.runner_version.clone(),
             min_free_gb: cfg.health.min_free_disk_gb,
+            devplat: crate::backend::DevplatCtx::for_pool(cfg, cfg.pool(&p.pool).unwrap()),
         }
     }
 
@@ -174,6 +215,7 @@ impl Daemon {
                     let old = s.ctx.read().clone();
                     if old.plan != c.plan
                         || old.pool != c.pool
+                        || old.devplat != c.devplat
                         || old.runner_version != c.runner_version
                     {
                         *s.ctx.write() = c.clone();
@@ -232,6 +274,7 @@ impl Daemon {
                 desired: tx,
                 health_now: Notify::new(),
                 health_full: AtomicBool::new(true),
+                infra_quarantine: AtomicBool::new(false),
                 cpu_prev: Mutex::new((0, std::time::Instant::now())),
                 #[cfg(windows)]
                 job: Mutex::new(None),
@@ -291,6 +334,26 @@ impl Daemon {
         loop {
             if !self.wait_runnable(&s).await {
                 return;
+            }
+            if s.infra_quarantine.load(Ordering::SeqCst) {
+                let n = s.status.read().infra_failures_in_row;
+                self.ev(
+                    "health",
+                    "error",
+                    Some(&name),
+                    format!("{n} infrastructure failures in a row: slot quarantined until resumed"),
+                );
+                self.set(
+                    &s,
+                    SlotState::Quarantined,
+                    format!("{n} infrastructure failures in a row; resume to re-check it"),
+                );
+                let mut rx = s.desired.subscribe();
+                tokio::select! { _ = s.health_now.notified() => {}, _ = rx.changed() => {} }
+                s.infra_quarantine.store(false, Ordering::SeqCst);
+                s.status.write().infra_failures_in_row = 0;
+                s.health_full.store(true, Ordering::SeqCst);
+                continue;
             }
             let ctx = s.ctx.read().clone();
             let gen = *self.generation.borrow();
@@ -373,16 +436,35 @@ impl Daemon {
             if *s.desired.borrow() != Desired::Run || self.suspended.load(Ordering::SeqCst) {
                 continue;
             }
+            // DevPlat slots do not register anywhere: the runner claims one job with the pool credential.
+            if ctx.devplat.is_some() {
+                let ok = self.run_devplat(&s, &ctx, gen).await;
+                s.status.write().job = None;
+                if ok {
+                    backoff = 5;
+                } else {
+                    self.backoff(
+                        &s,
+                        &mut backoff,
+                        "devplat runner exited abnormally; restarting".into(),
+                    )
+                    .await;
+                }
+                continue;
+            }
             // 3. register (ephemeral: one job, then the registration is gone)
             self.set(&s, SlotState::Registering, "registering with GitHub");
-            let (labels, nodef) = ctx.pool.labels_for(&ctx.host, ctx.plan.n);
+            // Clear this slot's earlier registrations first; one GitHub cannot delete (still "busy") is skipped
+            // by registering under a fresh name, so the new listener never inherits its stuck session.
+            let reg_name = self.reserve_runner_name(&ctx).await;
+            let (labels, nodef) = ctx.pool.labels_for_name(&ctx.host, &reg_name);
             let rid = match self.gh.registration_token(&ctx.pool.repo).await {
                 Err(e) => {
                     self.backoff(&s, &mut backoff, format!("no registration token: {e}"))
                         .await;
                     continue;
                 }
-                Ok(tok) => match backend::configure(&ctx, &tok, &labels, nodef).await {
+                Ok(tok) => match backend::configure(&ctx, &reg_name, &tok, &labels, nodef).await {
                     Err(e) => {
                         self.ev(
                             "lifecycle",
@@ -441,6 +523,175 @@ impl Daemon {
         let mut rx = s.desired.subscribe();
         tokio::select! { _ = tokio::time::sleep(Duration::from_secs(*b)) => {}, _ = rx.changed() => {} }
         *b = (*b * 2).min(300);
+    }
+
+    /// DevPlat slot life: run `devplat runner --claim --once` until it claims and finishes one job (an ephemeral
+    /// slot, like a GitHub one). A run that finds nothing waiting ends at once; the slot waits a few seconds and
+    /// asks again without re-cleaning or re-checking. Returns false on an abnormal exit (server unreachable,
+    /// credential refused, crash), which makes the slot back off.
+    async fn run_devplat(&self, s: &Arc<Slot>, ctx: &SlotCtx, gen: u64) -> bool {
+        let name = ctx.plan.name.clone();
+        let idle_poll = Duration::from_secs(5);
+        let logp = self
+            .data
+            .join("logs")
+            .join("slots")
+            .join(format!("{name}.log"));
+        let _ = std::fs::create_dir_all(logp.parent().unwrap());
+        let mut drx = s.desired.subscribe();
+        let mut grx = self.generation.subscribe();
+        let re_claim = regex::Regex::new(r"claimed job (\d+) \((.*)\) of (.*)$").unwrap();
+        loop {
+            if *s.desired.borrow() != Desired::Run
+                || self.suspended.load(Ordering::SeqCst)
+                || *grx.borrow() != gen
+            {
+                return true;
+            }
+            let mut r = match backend::spawn(ctx).await {
+                Ok(r) => r,
+                Err(e) => {
+                    self.ev(
+                        "lifecycle",
+                        "error",
+                        Some(&name),
+                        format!("start failed: {e:#}"),
+                    );
+                    return false;
+                }
+            };
+            #[cfg(windows)]
+            {
+                *s.job.lock() = r.job.clone();
+            }
+            self.set(s, SlotState::Idle, "waiting for a DevPlat job");
+            let mut logf = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&logp)
+                .ok();
+            let mut out = Box::pin(lossy_lines(r.child.stdout.take().unwrap()));
+            let mut err = Box::pin(lossy_lines(r.child.stderr.take().unwrap()));
+            let mut current: Option<JobRecord> = None;
+            let mut killed_why: Option<String> = None;
+            let (mut out_done, mut err_done) = (false, false);
+            let status = loop {
+                tokio::select! {
+                    l = out.next(), if !out_done => match l {
+                        Some(line) => { if let Some(f) = logf.as_mut() { use std::io::Write; let _ = writeln!(f, "{} {}", Utc::now().format("%Y-%m-%dT%H:%M:%SZ"), line); } }
+                        None => out_done = true,
+                    },
+                    l = err.next(), if !err_done => match l {
+                        Some(line) => {
+                            if let Some(f) = logf.as_mut() { use std::io::Write; let _ = writeln!(f, "{} [stderr] {}", Utc::now().format("%Y-%m-%dT%H:%M:%SZ"), line); }
+                            if let Some(c) = re_claim.captures(&line) {
+                                let jn = c[2].trim().to_string();
+                                let j = JobRecord { slot: name.clone(), repo: ctx.pool.repo.clone(), name: jn.clone(), started: Utc::now(), finished: None, result: "Running".into(), duration_s: None, run_id: None, job_id: None, verdict: None, rerun: false };
+                                self.jobs.upsert(j.clone());
+                                current = Some(j);
+                                s.status.write().job = Some(CurrentJob { name: jn.clone(), started: Some(Utc::now()) });
+                                self.set(s, SlotState::Busy, format!("running: {jn}"));
+                                self.ev("job", "info", Some(&name), format!("started DevPlat job '{jn}' (#{})", &c[1]));
+                            }
+                        }
+                        None => err_done = true,
+                    },
+                    _ = std::future::ready(()), if out_done && err_done => break r.child.wait().await.ok(),
+                    _ = drx.changed() => {
+                        let d = *drx.borrow();
+                        if d == Desired::Run { continue; }
+                        if d == Desired::PauseDrain && current.is_some() { self.set(s, SlotState::Busy, "pausing after this job"); continue; }
+                        killed_why = Some(match d { Desired::Remove => "slot removed", Desired::PauseNow => "stopped by user", _ => "paused" }.to_string());
+                        break None;
+                    },
+                    _ = grx.changed() => { if *grx.borrow() != gen { killed_why = Some("PC slept; restarting slot after wake".into()); break None; } },
+                }
+            };
+            backend::kill(ctx, &mut r).await;
+            #[cfg(windows)]
+            {
+                *s.job.lock() = None;
+            }
+            if let Some(why) = killed_why {
+                if let Some(mut j) = current.take() {
+                    self.ledger.l.lock().killed.push(Killed {
+                        runner: name.clone(),
+                        job: j.name.clone(),
+                        at: Utc::now(),
+                        why: why.clone(),
+                    });
+                    self.ledger.save();
+                    j.result = "Killed".into();
+                    j.finished = Some(Utc::now());
+                    j.duration_s =
+                        Some((Utc::now() - j.started).num_milliseconds() as f64 / 1000.0);
+                    j.verdict = Some(format!("infra: {why}"));
+                    self.jobs.upsert(j.clone());
+                    self.ev("recovery", "warn", Some(&name), format!("DevPlat job '{}' was stopped ({why}); DevPlat requeues it when its runner goes silent", j.name));
+                }
+                return true;
+            }
+            let code = status.and_then(|s| s.code()).unwrap_or(-1);
+            if let Some(mut j) = current.take() {
+                let res = if code == 0 { "Succeeded" } else { "Failed" };
+                j.finished = Some(Utc::now());
+                j.duration_s = Some((Utc::now() - j.started).num_milliseconds() as f64 / 1000.0);
+                j.result = res.into();
+                let jn = j.name.clone();
+                self.jobs.upsert(j);
+                s.status.write().jobs_done += 1;
+                if code == 0 {
+                    s.status.write().infra_failures_in_row = 0;
+                }
+                self.ev(
+                    "job",
+                    if code == 0 { "info" } else { "warn" },
+                    Some(&name),
+                    format!("job '{jn}' finished: {res}"),
+                );
+                return true;
+            }
+            if code != 0 {
+                self.ev(
+                    "lifecycle",
+                    "warn",
+                    Some(&name),
+                    format!("devplat runner exited without a job (exit {code}); see the slot log"),
+                );
+                return false;
+            }
+            // Nothing waiting: ask again shortly.
+            tokio::select! { _ = tokio::time::sleep(idle_poll) => {}, _ = drx.changed() => {}, _ = grx.changed() => {} }
+        }
+    }
+
+    /// Delete this slot's leftover registrations on GitHub and return the name to register under: the slot's
+    /// own name unless an old registration with it could not be deleted (see `pick_runner_name`).
+    async fn reserve_runner_name(&self, ctx: &SlotCtx) -> String {
+        let slot = ctx.plan.name.clone();
+        let mut stuck = std::collections::BTreeSet::new();
+        match self.gh.runners(&ctx.pool.repo).await {
+            Ok(list) => {
+                for r in list {
+                    let n = r["name"].as_str().unwrap_or("");
+                    if ar_core::config::slot_of_runner(n) != slot {
+                        continue;
+                    }
+                    let id = r["id"].as_u64().unwrap_or(0);
+                    if let Err(e) = self.gh.delete_runner(&ctx.pool.repo, id).await {
+                        self.ev("lifecycle", "warn", Some(&slot), format!("old registration {n} (id {id}) cannot be removed yet ({e}); registering under a fresh name"));
+                        stuck.insert(n.to_string());
+                    }
+                }
+            }
+            Err(e) => self.ev(
+                "lifecycle",
+                "warn",
+                Some(&slot),
+                format!("could not list runners to clear old registrations: {e}"),
+            ),
+        }
+        ar_core::config::pick_runner_name(&slot, &stuck)
     }
 
     /// Runs the listener until its one job finishes (or we stop it). Returns false on an abnormal exit.
@@ -547,10 +798,24 @@ impl Daemon {
                 *s.job.lock() = None;
             }
             let rid = s.status.write().runner_id.take();
-            if let Some(id) = rid {
-                let _ = self.gh.delete_runner(&ctx.pool.repo, id).await;
-            }
-            self.ev("lifecycle", "warn", Some(&name), format!("GitHub still held the previous session for runner {}; unregistered it and registering again", rid.map(|i| i.to_string()).unwrap_or("?".into())));
+            let deleted = match rid {
+                Some(id) => match self.gh.delete_runner(&ctx.pool.repo, id).await {
+                    Ok(()) => "unregistered it".to_string(),
+                    Err(e) => format!(
+                        "could not unregister it ({e}); the next registration uses a fresh name"
+                    ),
+                },
+                None => "no id to unregister".to_string(),
+            };
+            self.ev(
+                "lifecycle",
+                "warn",
+                Some(&name),
+                format!(
+                    "GitHub still held the previous session for runner {}; {deleted}",
+                    rid.map(|i| i.to_string()).unwrap_or("?".into())
+                ),
+            );
             return true;
         }
         let killed = killed_why.is_some();
@@ -723,7 +988,8 @@ impl Daemon {
             l.killed.retain(|k| k.at > since);
         }
         for repo in repos {
-            let runs = match self.gh.recent_runs(&repo, 40).await {
+            let forge = self.forge_for(&cfg, &repo);
+            let runs = match forge.list_runs(&repo, 40).await {
                 Ok(r) => r,
                 Err(e) => {
                     self.ev(
@@ -758,7 +1024,7 @@ impl Daemon {
                     self.ledger.l.lock().evaluated.push((id, attempt));
                     continue;
                 }
-                let jobs = match self.gh.jobs(&repo, id).await {
+                let jobs = match forge.list_jobs(&repo, id).await {
                     Ok(j) => j,
                     Err(_) => continue,
                 };
@@ -795,33 +1061,8 @@ impl Daemon {
                         .as_str()
                         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                         .map(|t| t.with_timezone(&Utc));
-                    let killed = self.ledger.l.lock().killed.iter().any(|k| {
-                        k.runner == rn
-                            && k.job == jn
-                            && done
-                                .map(|d| (d - k.at).num_minutes().abs() < 30)
-                                .unwrap_or(true)
-                    });
-                    let mut facts = ar_core::classify::JobFacts {
-                        conclusion: j["conclusion"].as_str().map(String::from),
-                        killed_by_supervisor: killed,
-                        ..Default::default()
-                    };
-                    facts.steps = j["steps"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .map(|s| ar_core::classify::StepInfo {
-                                    name: s["name"].as_str().unwrap_or("").into(),
-                                    conclusion: s["conclusion"].as_str().map(String::from),
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    facts.annotations = self.gh.annotations(&repo, jid).await;
-                    if !killed {
-                        facts.log = self.gh.job_log(&repo, jid).await;
-                    }
+                    let killed = self.was_killed_by_us(&rn, &jn, done);
+                    let facts = forge.job_facts(&repo, j, killed).await;
                     let v = ar_core::classify::classify(&facts);
                     // record the verdict in job history + slot counters
                     let vtxt = match &v {
@@ -833,7 +1074,7 @@ impl Daemon {
                     {
                         let mut l = self.jobs.list.lock();
                         if let Some(r) = l.iter_mut().rev().find(|r| {
-                            r.slot == rn
+                            r.slot == ar_core::config::slot_of_runner(&rn)
                                 && r.name == jn
                                 && (r.verdict.is_none() || r.run_id.is_none())
                         }) {
@@ -853,15 +1094,18 @@ impl Daemon {
                     };
                     if first_time && v.is_infra() {
                         let q = cfg.recovery.quarantine_after;
-                        if let Some(s) = self.slots.read().get(&rn) {
-                            let n = {
+                        if let Some(s) = self.slots.read().get(ar_core::config::slot_of_runner(&rn))
+                        {
+                            let (n, quarantine) = {
                                 let mut st = s.status.write();
-                                st.infra_failures_in_row += 1;
-                                st.infra_failures_in_row
+                                let r = infra_streak(st.infra_failures_in_row, killed, q);
+                                st.infra_failures_in_row = r.0;
+                                r
                             };
-                            if !killed && n >= q {
+                            if quarantine {
                                 s.health_full.store(true, Ordering::SeqCst);
-                                self.ev("health", "error", Some(&rn), format!("{n} infrastructure failures in a row: forcing a full health check before the next job"));
+                                s.infra_quarantine.store(true, Ordering::SeqCst);
+                                self.ev("health", "error", Some(&rn), format!("{n} infrastructure failures in a row: quarantining the slot (resume to re-enable)"));
                             }
                         }
                     }
@@ -891,6 +1135,11 @@ impl Daemon {
                     self.ledger.save();
                     continue;
                 }
+                if !forge.can_rerun() {
+                    self.evd("recovery", "info", None, format!("{repo} run {id}: {} infra failure(s); this forge requeues them itself, nothing to re-run from here", infra.len()), json!({"run_id": id}));
+                    self.ledger.save();
+                    continue;
+                }
                 if attempt >= cfg.recovery.max_run_attempts as u64 {
                     self.evd("recovery", "warn", None, format!("{repo} run {id}: infra failure(s) but run is on attempt {attempt} (cap {}); not re-running", cfg.recovery.max_run_attempts), json!({"run_id": id}));
                     self.ledger.save();
@@ -899,19 +1148,20 @@ impl Daemon {
                 let (how, res) = if all_failed_are_our_infra {
                     (
                         "rerun-failed-jobs (gh run rerun --failed)",
-                        self.gh.rerun_failed(&repo, id).await,
+                        forge.rerun_failed(&repo, id).await,
                     )
                 } else {
-                    // Mixed: re-run only the first infra job; real failures are never re-run. Others follow on later attempts.
+                    // Mixed: re-run every infra-failed job one by one; real failures are never re-run.
+                    let mut res = Ok(());
+                    for (jid, _) in &infra {
+                        if let Err(e) = forge.rerun_job(&repo, *jid).await {
+                            res = Err(e);
+                            break;
+                        }
+                    }
                     (
-                        "single job re-run (real failures in this run are left alone)",
-                        self.gh
-                            .api(
-                                "POST",
-                                &format!("repos/{repo}/actions/jobs/{}/rerun", infra[0].0),
-                            )
-                            .await
-                            .map(|_| ()),
+                        "per-job re-run (real failures in this run are left alone)",
+                        res,
                     )
                 };
                 match res {
@@ -1011,6 +1261,7 @@ impl Daemon {
                 .map(|r| serde_json::to_value(r).unwrap())
                 .collect(),
             last_power_event: self.events.last_of("power"),
+            fabric: self.fabric.snapshot(&cfg.fabric),
         }
     }
 
@@ -1021,5 +1272,24 @@ impl Daemon {
         std::fs::write(&tmp, format!("{head}{s}"))?;
         std::fs::rename(&tmp, &self.cfg_path)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod streak_tests {
+    use super::infra_streak;
+    #[test]
+    fn quarantines_after_n_consecutive_infra_failures() {
+        assert_eq!(infra_streak(0, false, 2), (1, false));
+        assert_eq!(infra_streak(1, false, 2), (2, true));
+        assert_eq!(infra_streak(2, false, 2), (3, true));
+    }
+    #[test]
+    fn supervisor_kills_do_not_count() {
+        assert_eq!(infra_streak(1, true, 2), (1, false));
+    }
+    #[test]
+    fn zero_disables_quarantine() {
+        assert_eq!(infra_streak(9, false, 0), (10, false));
     }
 }
