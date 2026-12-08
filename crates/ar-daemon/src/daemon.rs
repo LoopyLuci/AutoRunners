@@ -183,6 +183,7 @@ impl Daemon {
             host: cfg.host.name.clone(),
             runner_version: cfg.host.runner_version.clone(),
             min_free_gb: cfg.health.min_free_disk_gb,
+            devplat: crate::backend::DevplatCtx::for_pool(cfg, cfg.pool(&p.pool).unwrap()),
         }
     }
 
@@ -212,6 +213,7 @@ impl Daemon {
                     let old = s.ctx.read().clone();
                     if old.plan != c.plan
                         || old.pool != c.pool
+                        || old.devplat != c.devplat
                         || old.runner_version != c.runner_version
                     {
                         *s.ctx.write() = c.clone();
@@ -432,6 +434,22 @@ impl Daemon {
             if *s.desired.borrow() != Desired::Run || self.suspended.load(Ordering::SeqCst) {
                 continue;
             }
+            // DevPlat slots do not register anywhere: the runner claims one job with the pool credential.
+            if ctx.devplat.is_some() {
+                let ok = self.run_devplat(&s, &ctx, gen).await;
+                s.status.write().job = None;
+                if ok {
+                    backoff = 5;
+                } else {
+                    self.backoff(
+                        &s,
+                        &mut backoff,
+                        "devplat runner exited abnormally; restarting".into(),
+                    )
+                    .await;
+                }
+                continue;
+            }
             // 3. register (ephemeral: one job, then the registration is gone)
             self.set(&s, SlotState::Registering, "registering with GitHub");
             let (labels, nodef) = ctx.pool.labels_for(&ctx.host, ctx.plan.n);
@@ -500,6 +518,146 @@ impl Daemon {
         let mut rx = s.desired.subscribe();
         tokio::select! { _ = tokio::time::sleep(Duration::from_secs(*b)) => {}, _ = rx.changed() => {} }
         *b = (*b * 2).min(300);
+    }
+
+    /// DevPlat slot life: run `devplat runner --claim --once` until it claims and finishes one job (an ephemeral
+    /// slot, like a GitHub one). A run that finds nothing waiting ends at once; the slot waits a few seconds and
+    /// asks again without re-cleaning or re-checking. Returns false on an abnormal exit (server unreachable,
+    /// credential refused, crash), which makes the slot back off.
+    async fn run_devplat(&self, s: &Arc<Slot>, ctx: &SlotCtx, gen: u64) -> bool {
+        let name = ctx.plan.name.clone();
+        let idle_poll = Duration::from_secs(5);
+        let logp = self
+            .data
+            .join("logs")
+            .join("slots")
+            .join(format!("{name}.log"));
+        let _ = std::fs::create_dir_all(logp.parent().unwrap());
+        let mut drx = s.desired.subscribe();
+        let mut grx = self.generation.subscribe();
+        let re_claim = regex::Regex::new(r"claimed job (\d+) \((.*)\) of (.*)$").unwrap();
+        loop {
+            if *s.desired.borrow() != Desired::Run
+                || self.suspended.load(Ordering::SeqCst)
+                || *grx.borrow() != gen
+            {
+                return true;
+            }
+            let mut r = match backend::spawn(ctx).await {
+                Ok(r) => r,
+                Err(e) => {
+                    self.ev(
+                        "lifecycle",
+                        "error",
+                        Some(&name),
+                        format!("start failed: {e:#}"),
+                    );
+                    return false;
+                }
+            };
+            #[cfg(windows)]
+            {
+                *s.job.lock() = r.job.clone();
+            }
+            self.set(s, SlotState::Idle, "waiting for a DevPlat job");
+            let mut logf = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&logp)
+                .ok();
+            let mut out = Box::pin(lossy_lines(r.child.stdout.take().unwrap()));
+            let mut err = Box::pin(lossy_lines(r.child.stderr.take().unwrap()));
+            let mut current: Option<JobRecord> = None;
+            let mut killed_why: Option<String> = None;
+            let (mut out_done, mut err_done) = (false, false);
+            let status = loop {
+                tokio::select! {
+                    l = out.next(), if !out_done => match l {
+                        Some(line) => { if let Some(f) = logf.as_mut() { use std::io::Write; let _ = writeln!(f, "{} {}", Utc::now().format("%Y-%m-%dT%H:%M:%SZ"), line); } }
+                        None => out_done = true,
+                    },
+                    l = err.next(), if !err_done => match l {
+                        Some(line) => {
+                            if let Some(f) = logf.as_mut() { use std::io::Write; let _ = writeln!(f, "{} [stderr] {}", Utc::now().format("%Y-%m-%dT%H:%M:%SZ"), line); }
+                            if let Some(c) = re_claim.captures(&line) {
+                                let jn = c[2].trim().to_string();
+                                let j = JobRecord { slot: name.clone(), repo: ctx.pool.repo.clone(), name: jn.clone(), started: Utc::now(), finished: None, result: "Running".into(), duration_s: None, run_id: None, job_id: None, verdict: None, rerun: false };
+                                self.jobs.upsert(j.clone());
+                                current = Some(j);
+                                s.status.write().job = Some(CurrentJob { name: jn.clone(), started: Some(Utc::now()) });
+                                self.set(s, SlotState::Busy, format!("running: {jn}"));
+                                self.ev("job", "info", Some(&name), format!("started DevPlat job '{jn}' (#{})", &c[1]));
+                            }
+                        }
+                        None => err_done = true,
+                    },
+                    _ = std::future::ready(()), if out_done && err_done => break r.child.wait().await.ok(),
+                    _ = drx.changed() => {
+                        let d = *drx.borrow();
+                        if d == Desired::Run { continue; }
+                        if d == Desired::PauseDrain && current.is_some() { self.set(s, SlotState::Busy, "pausing after this job"); continue; }
+                        killed_why = Some(match d { Desired::Remove => "slot removed", Desired::PauseNow => "stopped by user", _ => "paused" }.to_string());
+                        break None;
+                    },
+                    _ = grx.changed() => { if *grx.borrow() != gen { killed_why = Some("PC slept; restarting slot after wake".into()); break None; } },
+                }
+            };
+            backend::kill(ctx, &mut r).await;
+            #[cfg(windows)]
+            {
+                *s.job.lock() = None;
+            }
+            if let Some(why) = killed_why {
+                if let Some(mut j) = current.take() {
+                    self.ledger.l.lock().killed.push(Killed {
+                        runner: name.clone(),
+                        job: j.name.clone(),
+                        at: Utc::now(),
+                        why: why.clone(),
+                    });
+                    self.ledger.save();
+                    j.result = "Killed".into();
+                    j.finished = Some(Utc::now());
+                    j.duration_s =
+                        Some((Utc::now() - j.started).num_milliseconds() as f64 / 1000.0);
+                    j.verdict = Some(format!("infra: {why}"));
+                    self.jobs.upsert(j.clone());
+                    self.ev("recovery", "warn", Some(&name), format!("DevPlat job '{}' was stopped ({why}); DevPlat requeues it when its runner goes silent", j.name));
+                }
+                return true;
+            }
+            let code = status.and_then(|s| s.code()).unwrap_or(-1);
+            if let Some(mut j) = current.take() {
+                let res = if code == 0 { "Succeeded" } else { "Failed" };
+                j.finished = Some(Utc::now());
+                j.duration_s = Some((Utc::now() - j.started).num_milliseconds() as f64 / 1000.0);
+                j.result = res.into();
+                let jn = j.name.clone();
+                self.jobs.upsert(j);
+                s.status.write().jobs_done += 1;
+                if code == 0 {
+                    s.status.write().infra_failures_in_row = 0;
+                }
+                self.ev(
+                    "job",
+                    if code == 0 { "info" } else { "warn" },
+                    Some(&name),
+                    format!("job '{jn}' finished: {res}"),
+                );
+                return true;
+            }
+            if code != 0 {
+                self.ev(
+                    "lifecycle",
+                    "warn",
+                    Some(&name),
+                    format!("devplat runner exited without a job (exit {code}); see the slot log"),
+                );
+                return false;
+            }
+            // Nothing waiting: ask again shortly.
+            tokio::select! { _ = tokio::time::sleep(idle_poll) => {}, _ = drx.changed() => {}, _ = grx.changed() => {} }
+        }
     }
 
     /// Runs the listener until its one job finishes (or we stop it). Returns false on an abnormal exit.

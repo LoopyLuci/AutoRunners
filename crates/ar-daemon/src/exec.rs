@@ -473,6 +473,7 @@ pub async fn execute(d: &D, op: &str, p: Value) -> R {
                 host: cfg.host.name.clone(),
                 runner_version: cfg.host.runner_version.clone(),
                 min_free_gb: cfg.health.min_free_disk_gb,
+                devplat: crate::backend::DevplatCtx::for_pool(&cfg, &pl),
             };
             d.ev("lifecycle", "info", None, format!("provisioning pool {id}"));
             let out = crate::backend::provision(&ctx, &d.gh).await.map_err(|x| {

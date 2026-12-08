@@ -40,6 +40,57 @@ is `config\autorunners.toml` in this repo by default (override with
 `AUTORUNNERS_CONFIG` or `autorunnersd --config <path>`; a `config-path` file in the
 data dir takes precedence over the default).
 
+## Forges: GitHub and DevPlat
+
+Each `[[repo]]` lives on one forge: `forge = "github"` (the default; runners register through the `gh` login) or
+`forge = "devplat"`. A pool belongs to a repo and follows its forge. Slots, health gates, the thread/RAM budget (job
+object or systemd scope), sleep/wake handling, slot logs and the job list work the same on both.
+
+A DevPlat slot never registers anywhere. Its life is one ephemeral job: clean, health check, then
+
+    devplat runner --claim --server <url> --pool <pool> --credential-file <file> --name <slot> [--labels <pool labels>] --once
+
+The runner claims one job of the DevPlat runner pool with the pool credential, runs it and reports the result.
+If nothing is waiting it ends at once and the slot asks again a few seconds later. Failures are read back from
+DevPlat's REST API (`GET /api/v1/pools/<pool>/jobs`) and classified by the same classifier as GitHub jobs: the
+runner's finish `reason` (`infra` or `real`) decides, a job AutoRunners itself stopped (sleep, pause, shutdown)
+counts as infrastructure, and a real failure is never re-run. DevPlat requeues infrastructure failures itself
+(its `ci_infra_retries` setting), so AutoRunners does not call a re-run for DevPlat jobs.
+
+```toml
+[host]
+name = "workstation"
+runner_version = "2.338.2"
+devplat_windows = 'C:\tools\devplat.exe'      # full path of the devplat executable for Windows pools
+devplat_wsl = "/usr/local/bin/devplat"        # ... and inside the WSL distro for WSL pools
+
+[[repo]]
+slug = "devplat-main"                         # any short id; used in pool config, logs and the job list
+forge = "devplat"
+url = "https://devplat.example"
+credential_file = 'C:\ProgramData\AutoRunners\devplat-farm.cred'   # holds the pool credential; never logged
+pool = "farm"                                 # the runner pool's name on the DevPlat server
+
+[[pool]]
+id = "dp-win"
+repo = "devplat-main"
+platform = "windows"
+mode = "live"
+count = 2
+threads_per_runner = 4
+memory_mb_per_runner = 4096
+root = 'C:\ar\dp-win'
+labels = ["windows"]                          # must be labels the DevPlat pool has; omit for all of its labels
+sccache = false
+```
+
+Create the pool on the DevPlat side with `devplat admin pool create farm --labels windows,linux` (the credential is
+printed once; put it in the file). A pipeline job asks for the pool with `runner: pool:farm`. For WSL pools the
+credential file may be a Windows path; it is passed to the runner as `/mnt/<drive>/...`. After updating AutoRunners,
+reinstall the WSL helper script (`provision`, or restart the service) so `slot.sh` supports DevPlat slots.
+GitHub-only operations (`github_runners`, `unregister_stale`, `provision`'s runner download) do not apply to DevPlat
+repos. DevPlat's own job list is the source of truth when a stopped job's runner goes silent: DevPlat requeues it.
+
 ## Interfaces
 
 Every interface is the same operations dispatcher (`exec::execute`) wearing a

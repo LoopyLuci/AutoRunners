@@ -348,4 +348,112 @@ mod tests {
         let e = f.pool_jobs(0).await.unwrap_err().to_string();
         assert!(e.contains("pool credential file"), "{e}");
     }
+
+    /// End to end against a real DevPlat server, built from the DevPlat repo (branch feat/fabric-integration).
+    /// Ignored by default; run with `AR_DEVPLAT_BIN=<path to devplat executable> cargo test -p ar-daemon -- --ignored devplat_server`.
+    /// It makes a pool on a throw-away data folder, starts the server on loopback, checks the REST client
+    /// against it (credential accepted, pool job list, claim answering "nothing waiting") and runs the exact
+    /// `devplat runner --claim --once` command line a slot runs, which must end cleanly when no job waits.
+    #[test]
+    #[ignore = "needs AR_DEVPLAT_BIN: a devplat executable built from the DevPlat repo"]
+    fn devplat_server_claim_roundtrip() {
+        let Ok(bin) = std::env::var("AR_DEVPLAT_BIN") else {
+            eprintln!("AR_DEVPLAT_BIN is not set; skipping");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let run = |args: &[&str]| {
+            std::process::Command::new(&bin)
+                .args(args)
+                .output()
+                .expect("run devplat")
+        };
+        let port = || {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let (p1, p2) = (port(), port());
+        let made = run(&[
+            "admin",
+            "pool",
+            "--data",
+            data.to_str().unwrap(),
+            "create",
+            "farm",
+            "--labels",
+            "linux",
+        ]);
+        assert!(
+            made.status.success(),
+            "{}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+        let text = String::from_utf8_lossy(&made.stdout).to_string();
+        let credential = text.lines().last().unwrap().trim().to_string();
+        assert!(
+            credential.starts_with("dpp_"),
+            "no credential in the output"
+        );
+        let cred_file = dir.path().join("farm.cred");
+        std::fs::write(&cred_file, &credential).unwrap();
+
+        let mut server = std::process::Command::new(&bin)
+            .args([
+                "serve",
+                "--data",
+                data.to_str().unwrap(),
+                "--listen",
+                &format!("127.0.0.1:{p1}"),
+                "--pages-listen",
+                &format!("127.0.0.1:{p2}"),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start devplat serve");
+        let url = format!("http://127.0.0.1:{p1}");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let forge = DevplatForge::new(&url, "farm", cred_file.to_str().unwrap());
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // wait for the server
+            let mut jobs = None;
+            for _ in 0..60 {
+                if let Ok(j) = rt.block_on(forge.pool_jobs(0)) {
+                    jobs = Some(j);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            assert_eq!(jobs.expect("the server never answered").len(), 0);
+            assert!(rt
+                .block_on(forge.claim(&[], "ar-test-farm-1"))
+                .unwrap()
+                .is_none());
+            // the slot's own command line
+            let mut ctx =
+                crate::backend::devplat_tests::ctx(ar_core::config::Platform::Windows, &["linux"]);
+            let d = ctx.devplat.as_mut().unwrap();
+            d.url = url.clone();
+            d.credential_file = cred_file.display().to_string();
+            let args = ctx.devplat_args().unwrap();
+            let out = std::process::Command::new(&bin)
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }));
+        let _ = server.kill();
+        let _ = server.wait();
+        if let Err(e) = outcome {
+            std::panic::resume_unwind(e);
+        }
+    }
 }

@@ -14,8 +14,55 @@ use tokio::process::{Child, Command};
 pub const SLOT_SH: &str = include_str!("../../../pools/wsl/slot.sh");
 pub const PROVISION_SH: &str = include_str!("../../../pools/wsl/provision.sh");
 
+/// Where a DevPlat pool's slots take their jobs from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DevplatCtx {
+    pub url: String,
+    /// The pool's name on the DevPlat server.
+    pub pool: String,
+    pub credential_file: String,
+    /// The `devplat` executable for this slot's platform (`host.devplat_windows` / `host.devplat_wsl`).
+    pub exe: String,
+}
+
+impl DevplatCtx {
+    pub fn for_pool(cfg: &ar_core::config::Config, pool: &Pool) -> Option<Self> {
+        let r = cfg.repo(&pool.repo)?;
+        if r.forge != ar_core::config::ForgeKind::Devplat {
+            return None;
+        }
+        let exe = match pool.platform {
+            Platform::Windows => cfg.host.devplat_windows.clone(),
+            Platform::Wsl => cfg.host.devplat_wsl.clone(),
+        }?;
+        Some(Self {
+            url: r.url.clone()?,
+            pool: r.pool.clone()?,
+            credential_file: r.credential_file.clone()?,
+            exe,
+        })
+    }
+}
+
+/// A Windows path as seen from inside WSL (`C:\x\y` -> `/mnt/c/x/y`); other paths are returned unchanged.
+pub fn wsl_path(p: &str) -> String {
+    let b = p.as_bytes();
+    if b.len() > 2 && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') && b[0].is_ascii_alphabetic()
+    {
+        format!(
+            "/mnt/{}/{}",
+            (b[0] as char).to_ascii_lowercase(),
+            p[3..].replace('\\', "/")
+        )
+    } else {
+        p.to_string()
+    }
+}
+
 #[derive(Clone)]
 pub struct SlotCtx {
+    /// Set when the pool's repo lives on DevPlat: the slot runs `devplat runner --claim` instead of a GitHub listener.
+    pub devplat: Option<DevplatCtx>,
     pub pool: Pool,
     pub plan: SlotPlan,
     pub host: String,
@@ -58,6 +105,37 @@ impl SlotCtx {
     }
     pub fn user(&self) -> &str {
         self.pool.user.as_deref().unwrap_or("gh-runner")
+    }
+    /// The arguments of `devplat runner` for one ephemeral claim (one job per slot life).
+    pub fn devplat_args(&self) -> Option<Vec<String>> {
+        let d = self.devplat.as_ref()?;
+        let cred = match self.pool.platform {
+            Platform::Windows => d.credential_file.clone(),
+            Platform::Wsl => wsl_path(&d.credential_file),
+        };
+        let mut a: Vec<String> = [
+            "runner",
+            "--claim",
+            "--server",
+            &d.url,
+            "--pool",
+            &d.pool,
+            "--credential-file",
+            &cred,
+            "--name",
+            &self.plan.name,
+        ]
+        .iter()
+        .map(|x| x.to_string())
+        .collect();
+        // Only the pool's own labels: DevPlat refuses labels its pool does not have, and our default
+        // labels (autorunners, host, slot name) are GitHub routing labels.
+        if !self.pool.labels.is_empty() {
+            a.push("--labels".into());
+            a.push(self.pool.labels.join(","));
+        }
+        a.push("--once".into());
+        Some(a)
     }
     pub fn url(&self) -> String {
         format!("https://github.com/{}", self.pool.repo)
@@ -339,11 +417,15 @@ fn wsl_heal_script(user: &str) -> String {
 pub async fn prepare(ctx: &SlotCtx, gh: &crate::github::Gh) -> Result<()> {
     match ctx.pool.platform {
         Platform::Wsl => {
-            let pkg = format!(
-                "{}/pkg/actions-runner-linux-x64-{}.tar.gz",
-                ctx.base(),
-                ctx.runner_version
-            );
+            let pkg = if ctx.devplat.is_some() {
+                "-".to_string()
+            } else {
+                format!(
+                    "{}/pkg/actions-runner-linux-x64-{}.tar.gz",
+                    ctx.base(),
+                    ctx.runner_version
+                )
+            };
             let (rc, o) = wsl(
                 ctx.distro(),
                 "root",
@@ -373,7 +455,7 @@ pub async fn prepare(ctx: &SlotCtx, gh: &crate::github::Gh) -> Result<()> {
         Platform::Windows => {
             let d = PathBuf::from(ctx.dir());
             std::fs::create_dir_all(&d)?;
-            if !d.join(r"bin\Runner.Listener.exe").exists() {
+            if ctx.devplat.is_none() && !d.join(r"bin\Runner.Listener.exe").exists() {
                 let pkg = ctx.win_pkg();
                 if !pkg.exists() {
                     std::fs::create_dir_all(pkg.parent().unwrap())?;
@@ -517,6 +599,9 @@ pub async fn health(ctx: &SlotCtx, full: bool) -> HealthReport {
     let mut checks = checks;
     if ctx.pool.platform == Platform::Wsl {
         checks.push(wsl_host_disk(ctx).await);
+        if let Some(dp) = &ctx.devplat {
+            checks.extend(wsl_devplat_checks(ctx, dp).await);
+        }
     }
     if full && ctx.pool.sccache && ctx.pool.platform == Platform::Windows {
         // The probe build started a cache server outside the slot's job; stop it so the slot's own one (inside the job) takes over.
@@ -538,6 +623,31 @@ pub async fn health(ctx: &SlotCtx, full: bool) -> HealthReport {
         checks,
         duration_ms: t0.elapsed().as_millis() as u64,
     }
+}
+
+/// A DevPlat WSL slot needs the `devplat` executable and a readable credential file inside the distro.
+async fn wsl_devplat_checks(ctx: &SlotCtx, dp: &DevplatCtx) -> Vec<CheckResult> {
+    let mut out = vec![];
+    let cred = wsl_path(&dp.credential_file);
+    for (name, flag, path, hint) in [
+        ("devplat", "-x", dp.exe.as_str(), "host.devplat_wsl"),
+        ("devplat-credential", "-s", cred.as_str(), "credential_file"),
+    ] {
+        let ok = matches!(
+            wsl(ctx.distro(), "root", &["test", flag, path], None, 30).await,
+            Ok((0, _))
+        );
+        out.push(CheckResult {
+            status: if ok { "ok" } else { "fail" }.into(),
+            name: name.into(),
+            detail: if ok {
+                "usable".into()
+            } else {
+                format!("{path} missing, empty or not executable ({hint})")
+            },
+        });
+    }
+    out
 }
 
 /// The distro's ext4.vhdx grows on the Windows drive that holds it, so a WSL slot is only healthy
@@ -586,11 +696,36 @@ async fn win_health(ctx: &SlotCtx, full: bool) -> Vec<CheckResult> {
     let env = ctx.env();
     let path = env.get("PATH").cloned().unwrap_or_default();
     let d = ctx.dir();
-    let listener = Path::new(&d).join(r"bin\Runner.Listener.exe");
-    if listener.exists() {
-        r("ok", "runner", listener.display().to_string())
+    if let Some(dp) = &ctx.devplat {
+        if Path::new(&dp.exe).is_file() {
+            r("ok", "devplat", dp.exe.clone())
+        } else {
+            r(
+                "fail",
+                "devplat",
+                format!("{} missing (host.devplat_windows)", dp.exe),
+            )
+        }
+        // Only whether the file is usable is reported, never what is in it.
+        match std::fs::read_to_string(&dp.credential_file) {
+            Ok(c) if !c.trim().is_empty() => r(
+                "ok",
+                "devplat-credential",
+                "credential file readable".into(),
+            ),
+            _ => r(
+                "fail",
+                "devplat-credential",
+                format!("{} missing or empty", dp.credential_file),
+            ),
+        }
     } else {
-        r("fail", "runner", format!("{} missing", listener.display()))
+        let listener = Path::new(&d).join(r"bin\Runner.Listener.exe");
+        if listener.exists() {
+            r("ok", "runner", listener.display().to_string())
+        } else {
+            r("fail", "runner", format!("{} missing", listener.display()))
+        }
     }
     // 1. The bash the runner will pick for `shell: bash` (tonight's failure: it picked WSL's System32\bash.exe).
     match which_like_runner("bash", &path) {
@@ -859,6 +994,15 @@ pub async fn spawn(ctx: &SlotCtx) -> Result<Running> {
                 &ctx.plan.memory_mb.to_string(),
                 &swap,
             ])
+            .args(
+                ctx.devplat_args()
+                    .map(|a| {
+                        std::iter::once(ctx.devplat.as_ref().unwrap().exe.clone())
+                            .chain(a)
+                            .collect::<Vec<String>>()
+                    })
+                    .unwrap_or_default(),
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -913,7 +1057,13 @@ async fn spawn_windows(ctx: &SlotCtx) -> Result<Running> {
         let mut ch = start_in_job(&w, &["--start-server"], &sd, false)?;
         let _ = tokio::time::timeout(Duration::from_secs(60), ch.wait()).await;
     }
-    let child = start_in_job(&format!(r"{d}\bin\Runner.Listener.exe"), &["run"], &d, true)?;
+    let child = match (&ctx.devplat, ctx.devplat_args()) {
+        (Some(dp), Some(args)) => {
+            let a: Vec<&str> = args.iter().map(String::as_str).collect();
+            start_in_job(&dp.exe, &a, &d, true)?
+        }
+        _ => start_in_job(&format!(r"{d}\bin\Runner.Listener.exe"), &["run"], &d, true)?,
+    };
     Ok(Running {
         child,
         job: Some(job),
@@ -1099,5 +1249,67 @@ mod tests {
         assert!(s.contains("chown gh-runner:gh-runner"), "{s}");
         assert!(s.contains(".tmp.$$"), "{s}");
         assert!(s.contains("if ! \"$P\" --version"), "{s}");
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod devplat_tests {
+    use super::*;
+
+    pub(crate) fn ctx(platform: Platform, labels: &[&str]) -> SlotCtx {
+        let c =
+            ar_core::config::Config::from_toml(include_str!("../../../config/autorunners.toml"))
+                .unwrap();
+        let mut pool = c.pools[0].clone();
+        pool.platform = platform;
+        pool.labels = labels.iter().map(|s| s.to_string()).collect();
+        SlotCtx {
+            devplat: Some(DevplatCtx {
+                url: "https://devplat.example".into(),
+                pool: "farm".into(),
+                credential_file: r"C:\secrets\farm.cred".into(),
+                exe: r"C:\tools\devplat.exe".into(),
+            }),
+            plan: ar_core::config::SlotPlan {
+                pool: pool.id.clone(),
+                n: 1,
+                name: "ar-h-farm-1".into(),
+                cpus: vec![0, 1],
+                memory_mb: 2048,
+            },
+            pool,
+            host: "h".into(),
+            runner_version: "1".into(),
+            min_free_gb: 1,
+        }
+    }
+
+    #[test]
+    fn windows_claim_command_is_one_ephemeral_job() {
+        let a = ctx(Platform::Windows, &["gpu", "linux"])
+            .devplat_args()
+            .unwrap();
+        assert_eq!(
+            a.join(" "),
+            r"runner --claim --server https://devplat.example --pool farm --credential-file C:\secrets\farm.cred --name ar-h-farm-1 --labels gpu,linux --once"
+        );
+    }
+    #[test]
+    fn no_pool_labels_means_no_labels_flag_and_wsl_sees_a_mount_path() {
+        let a = ctx(Platform::Wsl, &[]).devplat_args().unwrap();
+        assert!(!a.contains(&"--labels".to_string()));
+        assert!(a.contains(&"/mnt/c/secrets/farm.cred".to_string()));
+        assert_eq!(a.last().unwrap(), "--once");
+    }
+    #[test]
+    fn github_pools_have_no_devplat_command() {
+        let mut c = ctx(Platform::Windows, &[]);
+        c.devplat = None;
+        assert!(c.devplat_args().is_none());
+    }
+    #[test]
+    fn wsl_path_maps_drive_letters_only() {
+        assert_eq!(wsl_path(r"D:\a\b.txt"), "/mnt/d/a/b.txt");
+        assert_eq!(wsl_path("/etc/x"), "/etc/x");
     }
 }
