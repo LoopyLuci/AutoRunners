@@ -506,7 +506,14 @@ impl Daemon {
                             if let Some(mut j) = current.take() { j.finished = Some(Utc::now()); j.duration_s = Some((Utc::now() - j.started).num_milliseconds() as f64 / 1000.0); j.result = res.clone(); self.jobs.upsert(j); }
                             s.status.write().jobs_done += 1;
                             if res == "Succeeded" { s.status.write().infra_failures_in_row = 0; }
-                            self.ev("job", if res == "Succeeded" { "info" } else { "warn" }, Some(&name), format!("job '{}' finished: {res}", c[1].trim()));
+                            let sc = self.sccache.read().get(&ctx.pool.id).cloned();
+                            self.evd(
+                                "job",
+                                if res == "Succeeded" { "info" } else { "warn" },
+                                Some(&name),
+                                format!("job '{}' finished: {res}", c[1].trim()),
+                                json!({"sccache": crate::telemetry::sccache_snapshot_value(sc.as_ref())}),
+                            );
                         }
                     }
                     _ => break r.child.wait().await.ok(),

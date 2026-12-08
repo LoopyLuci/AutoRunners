@@ -244,3 +244,37 @@ async fn sccache_loop(d: D) {
         }
     }
 }
+
+/// JSON snapshot of a pool's last-probed sccache stats (null when never probed), attached to job-end events.
+pub(crate) fn sccache_snapshot_value(stats: Option<&SccacheStats>) -> serde_json::Value {
+    match stats {
+        Some(s) => serde_json::to_value(s).unwrap_or(serde_json::Value::Null),
+        None => serde_json::Value::Null,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_serializes_stats() {
+        let s = SccacheStats {
+            pool: "td-linux".into(),
+            requests: 12,
+            hits: 3,
+            misses: 9,
+            hit_rate: 0.25,
+            cache_size_mb: 42.5,
+        };
+        let v = sccache_snapshot_value(Some(&s));
+        assert_eq!(v["pool"], "td-linux");
+        assert_eq!(v["requests"].as_u64(), Some(12));
+        assert_eq!(v["hit_rate"].as_f64(), Some(0.25));
+    }
+
+    #[test]
+    fn snapshot_none_is_null() {
+        assert_eq!(sccache_snapshot_value(None), serde_json::Value::Null);
+    }
+}

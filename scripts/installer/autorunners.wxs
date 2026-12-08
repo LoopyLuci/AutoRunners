@@ -3,12 +3,12 @@
      Tauri cache (%LOCALAPPDATA%\tauri\WixTools314):
        candle.exe -ext WixUtilExtension autorunners.wxs
        light.exe  -ext WixUtilExtension autorunners.wixobj \
-         -out ..\..\target\release\bundle\msi\AutoRunners_0.1.4_x64_en-US.msi -->
+         -out ..\..\target\release\bundle\msi\AutoRunners_0.1.5_x64_en-US.msi -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product Id="*" Name="AutoRunners" Language="1033" Version="0.1.4.0"
+  <Product Id="*" Name="AutoRunners" Language="1033" Version="0.1.5.0"
            Manufacturer="Recharged Ideas" UpgradeCode="{7C9E2A41-5B8D-4E6F-9A1C-2D3E4F506172}">
     <Package InstallerVersion="200" Compressed="yes" InstallScope="perUser"
-             Description="AutoRunners 0.1.4" Manufacturer="Recharged Ideas" />
+             Description="AutoRunners 0.1.5" Manufacturer="Recharged Ideas" />
     <MajorUpgrade AllowDowngrades="no"
                   DowngradeErrorMessage="A newer version of AutoRunners is already installed." />
     <Media Id="1" Cabinet="AutoRunners0.cab" EmbedCab="yes" />

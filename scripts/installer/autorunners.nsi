@@ -1,13 +1,13 @@
 ; AutoRunners NSIS installer (per-user). Build with the makensis from the
 ; Tauri cache (%LOCALAPPDATA%\tauri\NSIS\makensis.exe) or any NSIS 3.x:
 ;   makensis /DSRCDIR=C:\Projects\AutoRunners\target\release ^
-;            /DOUTFILE=C:\Projects\AutoRunners\target\release\bundle\nsis\AutoRunners_0.1.4_x64-setup.exe ^
+;            /DOUTFILE=C:\Projects\AutoRunners\target\release\bundle\nsis\AutoRunners_0.1.5_x64-setup.exe ^
 ;            autorunners.nsi
 Unicode true
 !include "MUI2.nsh"
 
 !ifndef OUTFILE
-  !define OUTFILE "AutoRunners_0.1.4_x64-setup.exe"
+  !define OUTFILE "AutoRunners_0.1.5_x64-setup.exe"
 !endif
 !ifndef SRCDIR
   !define SRCDIR "C:\Projects\AutoRunners\target\release"
@@ -20,10 +20,10 @@ InstallDirRegKey HKCU "Software\AutoRunners" "InstallDir"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
-VIProductVersion "0.1.4.0"
+VIProductVersion "0.1.5.0"
 VIAddVersionKey "ProductName" "AutoRunners"
-VIAddVersionKey "ProductVersion" "0.1.4"
-VIAddVersionKey "FileVersion" "0.1.4.0"
+VIAddVersionKey "ProductVersion" "0.1.5"
+VIAddVersionKey "FileVersion" "0.1.5.0"
 VIAddVersionKey "CompanyName" "Recharged Ideas"
 VIAddVersionKey "FileDescription" "AutoRunners installer"
 
@@ -48,7 +48,7 @@ Section "AutoRunners" SecMain
   CreateShortcut "$SMPROGRAMS\AutoRunners\AutoRunners.lnk" "$INSTDIR\autorunners-gui.exe"
   CreateShortcut "$SMPROGRAMS\AutoRunners\Uninstall AutoRunners.lnk" "$INSTDIR\uninstall.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AutoRunners" "DisplayName" "AutoRunners"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AutoRunners" "DisplayVersion" "0.1.4"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AutoRunners" "DisplayVersion" "0.1.5"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AutoRunners" "Publisher" "Recharged Ideas"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AutoRunners" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AutoRunners" "UninstallString" '"$INSTDIR\uninstall.exe"'
