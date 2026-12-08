@@ -1,8 +1,10 @@
 # Thread budget and layout
 
+> **Default since 2026-12-08:** `max_threads = 16`, every pool at `threads_per_runner = 3` (5 runners = 15 threads), leaving more of the host free. The measurements below were taken at the old 20-thread split.
+
 How the 20-thread budget is spent, and why. The numbers in `config/autorunners.toml`
 are validated on every load (`Config::validate`); the unit tests
-`shipped_config_is_valid_and_within_20_threads` and `plan_has_disjoint_cpus_per_platform`
+`shipped_config_is_valid_and_within_12_to_16_threads` and `plan_has_disjoint_cpus_per_platform`
 pin them.
 
 ## Host and budget

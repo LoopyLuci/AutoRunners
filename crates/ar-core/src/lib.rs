@@ -18,10 +18,10 @@ mod config_tests {
         Config::from_toml(include_str!("../../../config/autorunners.toml")).unwrap()
     }
     #[test]
-    fn shipped_config_is_valid_and_within_20_threads() {
+    fn shipped_config_is_valid_and_within_12_to_16_threads() {
         let c = sample();
         assert!(c.validate(24).is_empty(), "{:?}", c.validate(24));
-        assert!(c.total_threads() <= 20);
+        assert!((12..=16).contains(&c.total_threads()), "{}", c.total_threads());
     }
     #[test]
     fn fabric_section_is_optional_and_off_by_default() {
