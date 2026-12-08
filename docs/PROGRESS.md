@@ -404,3 +404,19 @@ Sleep/wake:
   https://github.com/LoopyLuci/AutoRunners/releases/tag/v0.1.5 carries NSIS setup (sha256 fd102e41...),
   MSI (c14b3209...) and autorunners-v0.1.5-win-x64.zip (db05dd73...), all downloaded back and
   SHA-256 verified identical to the local builds.
+
+## 2026-12-08: SmartMoneyNinja moved onto AutoRunners; DevPlat and ComputeFabric integration (0.1.6 work)
+
+- SmartMoneyNinja's two standalone runners (`smn-wsl` in its own `smn-runner` WSL distro, `SHIVATI-smn` Windows
+  service) were replaced by pools `smn-linux` and `smn-win`. The old runners were removed from GitHub, the service
+  disabled, the keep-alive tasks removed and the `smn-runner` distro deleted. TransferDaemon pools went to 2+1 slots so
+  the fleet stays at 20 threads / 24064 MB. `td-ci` gained `gh`, openssh-client, Xvfb and the Qt runtime libraries.
+- Verified on the new slots: SMN `uptime` and the full `security` workflow (pip-audit, pnpm audit, gitleaks, CodeQL
+  python + javascript-typescript). CodeQL was OOM-killed at the 2560 MB scope until `CODEQL_RAM=2048` was set in the
+  pool env; the kills were classified infra, re-run, and the slot quarantined after two (the new quarantine path).
+- Live bug found and fixed (8d3d8d9): a slot re-registering under a name GitHub still held busy looped on "session
+  already exists". Slots now delete their old registrations first and use a fresh `.rN` name when one cannot be
+  deleted yet; seen working live (`.r2` after a killed CodeQL job).
+- Forge trait with GitHub and DevPlat backends; DevPlat slots run `devplat runner --claim --once` (full claim/finish
+  cycle tested against a real DevPlat server). Optional ComputeFabric registration (`[fabric]`, off by default).
+

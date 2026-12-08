@@ -12,9 +12,12 @@ tasks restart the supervisor at logon and after a service kill.
 Current fleet (see `config/autorunners.toml` and `docs/THREADS.md` for the layout
 rationale and measurements):
 
-- `td-linux`: 3 slots x 4 vCPU in the `td-ci` WSL VM, 2560 MB cap each.
-- `td-win`: 2 slots x 4 host CPUs (12-19), 8 GB job limit each.
+- `td-linux` (TransferDaemon): 2 slots x 4 vCPU (0-7) in the `td-ci` WSL VM, 2560 MB cap each.
+- `smn-linux` (SmartMoneyNinja): 1 slot x 4 vCPU (8-11) in `td-ci`, 2560 MB cap (CodeQL held to 2048 MB).
+- `td-win` (TransferDaemon): 1 slot x 4 host CPUs (12-15), 8 GB job limit.
+- `smn-win` (SmartMoneyNinja): 1 slot x 4 host CPUs (16-19), 8 GB job limit, Python 3.12 first on PATH.
 - Total: 20 threads / 24064 MB of limits, inside the 20-thread / 24576 MB budget.
+- DevPlat repos (`forge = "devplat"`) can have pools of their own; see "Forges: GitHub and DevPlat".
 
 A pool in **probe** mode registers with only the `autorunners-probe` label plus
 its own name, so smoke jobs can target it by name while no real workflow job can
