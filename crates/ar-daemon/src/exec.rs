@@ -607,15 +607,16 @@ async fn rerun_infra(d: &D, repo: &str, id: u64, dry: bool) -> R {
             json!({"run_id": id, "dry_run": dry, "verdicts": verdicts, "rerun": false, "note": if infra.is_empty() { "no infrastructure failures: nothing to re-run" } else { "dry run" }}),
         );
     }
-    if infra.len() == failed_total {
-        d.gh.rerun_failed(repo, id).await.map_err(e)?;
-    } else {
-        d.gh.api(
-            "POST",
-            &format!("repos/{repo}/actions/jobs/{}/rerun", infra[0]),
-        )
-        .await
-        .map_err(e)?;
+    match ar_core::classify::rerun_plan(&infra, failed_total) {
+        ar_core::classify::RerunPlan::WholeRun => {
+            d.gh.rerun_failed(repo, id).await.map_err(e)?;
+        }
+        ar_core::classify::RerunPlan::Jobs(ids) => {
+            for jid in &ids {
+                d.gh.rerun_job(repo, *jid).await.map_err(e)?;
+            }
+        }
+        ar_core::classify::RerunPlan::Nothing => {}
     }
     d.ev(
         "recovery",
@@ -623,11 +624,7 @@ async fn rerun_infra(d: &D, repo: &str, id: u64, dry: bool) -> R {
         None,
         format!(
             "{repo} run {id}: manual infra re-run of {} job(s)",
-            if infra.len() == failed_total {
-                infra.len()
-            } else {
-                1
-            }
+            infra.len()
         ),
     );
     Ok(json!({"run_id": id, "verdicts": verdicts, "rerun": true}))

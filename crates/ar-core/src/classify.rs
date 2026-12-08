@@ -133,6 +133,25 @@ pub fn failed_step_log(log: &str) -> String {
         .join("\n")
 }
 
+/// What to re-run for a run whose failed jobs include `infra_jobs` infrastructure failures out of `failed_total`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RerunPlan {
+    Nothing,
+    /// Every failed job is infra: "re-run failed jobs" for the whole run.
+    WholeRun,
+    /// Mixed with real failures: only these jobs (all of them), never the real failures.
+    Jobs(Vec<u64>),
+}
+pub fn rerun_plan(infra_jobs: &[u64], failed_total: usize) -> RerunPlan {
+    if infra_jobs.is_empty() {
+        RerunPlan::Nothing
+    } else if infra_jobs.len() == failed_total {
+        RerunPlan::WholeRun
+    } else {
+        RerunPlan::Jobs(infra_jobs.to_vec())
+    }
+}
+
 pub fn classify(f: &JobFacts) -> Verdict {
     match f.conclusion.as_deref() {
         Some("success") | Some("skipped") | Some("neutral") => return Verdict::Success,
@@ -350,5 +369,12 @@ error: No space left on device
     #[test]
     fn unsegmented_log_is_used_whole() {
         assert_eq!(failed_step_log("plain text"), "plain text");
+    }
+
+    #[test]
+    fn rerun_plan_covers_all_infra_jobs_in_a_mixed_run() {
+        assert_eq!(rerun_plan(&[], 2), RerunPlan::Nothing);
+        assert_eq!(rerun_plan(&[1, 2], 2), RerunPlan::WholeRun);
+        assert_eq!(rerun_plan(&[1, 2], 3), RerunPlan::Jobs(vec![1, 2]));
     }
 }

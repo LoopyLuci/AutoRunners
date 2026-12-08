@@ -943,16 +943,17 @@ impl Daemon {
                         self.gh.rerun_failed(&repo, id).await,
                     )
                 } else {
-                    // Mixed: re-run only the first infra job; real failures are never re-run. Others follow on later attempts.
+                    // Mixed: re-run every infra-failed job one by one; real failures are never re-run.
+                    let mut res = Ok(());
+                    for (jid, _) in &infra {
+                        if let Err(e) = self.gh.rerun_job(&repo, *jid).await {
+                            res = Err(e);
+                            break;
+                        }
+                    }
                     (
-                        "single job re-run (real failures in this run are left alone)",
-                        self.gh
-                            .api(
-                                "POST",
-                                &format!("repos/{repo}/actions/jobs/{}/rerun", infra[0].0),
-                            )
-                            .await
-                            .map(|_| ()),
+                        "per-job re-run (real failures in this run are left alone)",
+                        res,
                     )
                 };
                 match res {
