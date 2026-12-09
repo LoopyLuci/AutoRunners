@@ -1564,7 +1564,8 @@ mod alloc_live_tests {
             s.status.write().state = SlotState::Idle;
             d.slots.write().insert(p.name.clone(), s);
         }
-        assert_eq!(kids.len(), 2);
+        // The live config has at least the two Windows pools this test re-pins; more may exist.
+        assert!(kids.len() >= 2);
         let td = d.slots.read()["ar-shivati-td-win-1"].clone();
         let smn = d.slots.read()["ar-shivati-smn-win-1"].clone();
         let aff = |s: &Slot| popcount(s.job.lock().as_ref().unwrap().limits().0);

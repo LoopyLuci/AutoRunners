@@ -8,18 +8,10 @@ gh = "gh"
 
 [budget]
 max_threads = 16
-max_memory_mb = 24576
+max_memory_mb = 28672
 windows_cpu_base = 12
 wsl_vm_processors = 12
 wsl_vm_memory_mb = 8192
-
-# Dynamic thread allocation (docs/THREADS.md). threads_per_runner of every pool is the GUARANTEED MINIMUM of
-# each slot; a slot that is running a job also borrows the threads of idle slots on the same platform (and
-# the spare part of max_threads), shared by pool `priority` (higher = bigger share) up to the pool's
-# `max_threads_per_runner`. "static" pins every slot to its own CPUs for good (the old behaviour).
-[allocation]
-mode = "dynamic"
-tick_secs = 5
 
 [recovery]
 auto_rerun = true
@@ -39,6 +31,10 @@ mcp_http = true
 a2a = true
 acp_comm = true
 
+[allocation]
+mode = "dynamic"
+tick_secs = 5
+
 [[repo]]
 slug = "LoopyLuci/TransferDaemon"
 enabled = true
@@ -54,13 +50,18 @@ slug = "LoopyLuci/SmartMoneyNinja"
 enabled = true
 forge = "github"
 
+[[repo]]
+slug = "LoopyLuci/Transferd"
+enabled = true
+forge = "github"
+
 [[pool]]
 id = "td-linux"
 repo = "LoopyLuci/TransferDaemon"
 platform = "wsl"
 enabled = true
 mode = "live"
-count = 2
+count = 1
 threads_per_runner = 3
 priority = 2
 max_threads_per_runner = 6
@@ -135,3 +136,43 @@ sccache_port = 0
 [pool.env]
 PATH = 'C:\Program Files\Git\bin;C:\Program Files\Git\usr\bin;X:\Dev\python312\Scripts;X:\Dev\python312;C:\VulkanSDK\1.4.357.0\Bin;C:\Program Files\Microsoft\jdk-17.0.19.10-hotspot\bin;C:\Program Files\Python311\Scripts\;C:\Program Files\Python311\;C:\Program Files\Eclipse Adoptium\jdk-11.0.28.6-hotspot\bin;C:\Program Files\Eclipse Adoptium\jdk-8.0.472.8-hotspot\bin;C:\Program Files\Common Files\Oracle\Java\javapath;C:\Program Files (x86)\Common Files\Oracle\Java\java8path;C:\Program Files (x86)\Common Files\Oracle\Java\javapath;C:\Program Files (x86)\NVIDIA Corporation\PhysX\Common;C:\Windows\system32;C:\Windows;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0\;C:\Windows\System32\OpenSSH\;C:\Program Files\Git\cmd;C:\Program Files\dotnet\;C:\ProgramData\chocolatey\bin;C:\Users\limpi\AppData\Local\nvm;C:\nvm4w\nodejs;D:\Toolz\Android Tools\platform-tools;C:\Program Files\Microsoft SQL Server\170\Tools\Binn\;C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\170\Tools\Binn\;Z:\LLVM\bin;C:\Program Files\Arduino CLI\;C:\Program Files\Go\bin;C:\ProgramData\chocolatey\lib\maven\apache-maven-3.9.12\bin;C:\Program Files\GitHub CLI\;C:\Program Files\Tailscale\;C:\Program Files\Warp\bin;;C:\Strawberry\c\bin;C:\Strawberry\perl\site\bin;C:\Strawberry\perl\bin;C:\Program Files\Git LFS;E:\Docker\resources\bin;C:\Program Files\PowerShell\7;C:\Program Files (x86)\Windows Kits\10\Windows Performance Toolkit\;C:\Program Files\PowerToys\DSCModules\;C:\Program Files\PowerToys\bin\;C:\Program Files\PowerShell\7\;C:\Program Files\CryptoMiner\bin'
 PIP_CACHE_DIR = 'X:\Dev\cache\pip'
+
+[[pool]]
+id = "tdx-linux"
+repo = "LoopyLuci/Transferd"
+platform = "wsl"
+enabled = true
+mode = "live"
+count = 1
+threads_per_runner = 3
+priority = 2
+max_threads_per_runner = 6
+memory_mb_per_runner = 2560
+labels = ["wsl"]
+root = "/home/gh-runner/ar/tdx-linux"
+distro = "td-ci"
+user = "gh-runner"
+sccache = true
+sccache_cache_gb = 10
+sccache_port = 4240
+
+[pool.env]
+
+[[pool]]
+id = "tdx-win"
+repo = "LoopyLuci/Transferd"
+platform = "windows"
+enabled = true
+mode = "live"
+count = 1
+threads_per_runner = 1
+priority = 2
+max_threads_per_runner = 4
+memory_mb_per_runner = 4096
+labels = ["msvc"]
+root = 'C:\ar\tdx-win'
+sccache = true
+sccache_cache_gb = 10
+sccache_port = 4260
+
+[pool.env]

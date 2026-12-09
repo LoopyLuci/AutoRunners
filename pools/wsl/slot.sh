@@ -76,8 +76,14 @@ config)
 run)
   UNIT=$1 U=$2 D=$3 CPUS=$4 MEM=$5 SWAP=$6; shift 6
   systemctl stop "$UNIT.scope" >/dev/null 2>&1 || true
-  cd "$D" && exec systemd-run --scope --quiet --collect --unit="$UNIT" -p MemoryMax="${MEM}M" -p MemorySwapMax="${SWAP}M" -p CPUWeight=60 \
-    runuser -u "$U" -- taskset -c "$CPUS" bash -c 'set -a; . ./.env; set +a
+  # "cg:<list>" pins through the scope's cpuset so `slot.sh cpus` can move it live; a plain list (or a host without
+  # the cpuset controller) pins with taskset for good.
+  pin=(taskset -c "${CPUS#cg:}"); cgp=()
+  if [ "${CPUS#cg:}" != "$CPUS" ] && grep -qw cpuset /sys/fs/cgroup/cgroup.controllers 2>/dev/null; then
+    pin=(); cgp=(-p "AllowedCPUs=${CPUS#cg:}")
+  fi
+  cd "$D" && exec systemd-run --scope --quiet --collect --unit="$UNIT" -p MemoryMax="${MEM}M" -p MemorySwapMax="${SWAP}M" -p CPUWeight=60 "${cgp[@]}" \
+    runuser -u "$U" -- "${pin[@]}" bash -c 'set -a; . ./.env; set +a
       # Per-slot cache server, started inside the scope so CPU and memory limits apply to its compiles; cwd is a dir that is never deleted.
       if [ -n "${RUSTC_WRAPPER:-}" ]; then (cd "$SCCACHE_DIR" && "$RUSTC_WRAPPER" --start-server >/dev/null 2>&1) || echo "sccache server did not start"; fi
       if [ $# -gt 0 ]; then exec "$@"; fi
