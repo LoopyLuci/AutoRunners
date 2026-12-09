@@ -90,7 +90,7 @@ fn remote_has_pool(s: &RemoteState, pool: &str) -> bool {
     let in_cfg = s
         .config
         .as_ref()
-        .and_then(|c| c["pools"].as_array())
+        .and_then(|c| c["pool"].as_array())
         .map(|a| a.iter().any(|p| p["id"].as_str() == Some(pool)))
         .unwrap_or(false);
     let in_slots = s
@@ -150,7 +150,7 @@ pub fn summarize(name: &str, local: bool, status: &Value, config: Option<&Value>
     let slots = status["slots"].as_array().cloned().unwrap_or_default();
     let mut pools: Vec<Value> = vec![];
     let mut ids: Vec<String> = config
-        .and_then(|c| c["pools"].as_array())
+        .and_then(|c| c["pool"].as_array())
         .map(|a| {
             a.iter()
                 .filter_map(|p| p["id"].as_str().map(String::from))
@@ -166,7 +166,7 @@ pub fn summarize(name: &str, local: bool, status: &Value, config: Option<&Value>
     }
     for id in ids {
         let cfgp = config
-            .and_then(|c| c["pools"].as_array())
+            .and_then(|c| c["pool"].as_array())
             .and_then(|a| a.iter().find(|p| p["id"].as_str() == Some(&id)));
         let mine: Vec<&Value> = slots
             .iter()
@@ -527,7 +527,7 @@ pub async fn pool_move(d: &D, p: &Value) -> R {
     }
     // 1. the pool on its source host
     let src = call(d, &from_name, "config_get", json!({})).await?;
-    let src_pool = src["config"]["pools"]
+    let src_pool = src["config"]["pool"]
         .as_array()
         .and_then(|a| a.iter().find(|x| x["id"].as_str() == Some(&pool)))
         .cloned()
@@ -540,7 +540,7 @@ pub async fn pool_move(d: &D, p: &Value) -> R {
         .to_string();
     let new_pool = target_pool(&src_pool, &overrides, &tgt_host)?;
     let mut tcfg = tgt["config"].clone();
-    if tcfg["pools"]
+    if tcfg["pool"]
         .as_array()
         .map(|a| a.iter().any(|x| x["id"].as_str() == Some(&pool)))
         .unwrap_or(false)
@@ -548,22 +548,22 @@ pub async fn pool_move(d: &D, p: &Value) -> R {
         return Err(format!("host '{to_name}' already has a pool '{pool}'"));
     }
     let repo = new_pool["repo"].as_str().unwrap_or("").to_string();
-    let repo_missing = !tcfg["repos"]
+    let repo_missing = !tcfg["repo"]
         .as_array()
         .map(|a| a.iter().any(|r| r["slug"].as_str() == Some(&repo)))
         .unwrap_or(false);
     if repo_missing {
-        let repo_entry = src["config"]["repos"]
+        let repo_entry = src["config"]["repo"]
             .as_array()
             .and_then(|a| a.iter().find(|r| r["slug"].as_str() == Some(&repo)))
             .cloned()
             .unwrap_or_else(|| json!({"slug": repo}));
-        tcfg["repos"]
+        tcfg["repo"]
             .as_array_mut()
             .ok_or("the target config has no repos list")?
             .push(repo_entry);
     }
-    tcfg["pools"]
+    tcfg["pool"]
         .as_array_mut()
         .ok_or("the target config has no pools list")?
         .push(new_pool.clone());
@@ -972,7 +972,7 @@ mod tests {
                "threads_per_runner": 2, "memory_mb_per_runner": 2048, "root": "/r", "distro": "d", "user": "u"})
     }
     fn host_config(name: &str, pools: Vec<Value>) -> Value {
-        json!({"config": {"host": {"name": name}, "repos": [{"slug": "o/r"}], "pools": pools}})
+        json!({"config": {"host": {"name": name}, "repo": [{"slug": "o/r"}], "pool": pools}})
     }
 
     /// A daemon on a temp dir whose config lists the given remotes (name, port) with a token file each.
@@ -1090,7 +1090,7 @@ mod tests {
                 {"name": "ar-v-p1-1", "pool": "p1", "state": "busy", "repo": "o/r", "platform": "wsl"},
                 {"name": "ar-v-p1-2", "pool": "p1", "state": "idle", "repo": "o/r", "platform": "wsl"}],
                 "telemetry": {"threads_allocated": 5, "thread_budget": 8}})),
-            "config_get" => Ok(json!({"config": {"pools": [{"id": "p1", "repo": "o/r", "platform": "wsl", "enabled": true, "count": 2, "threads_per_runner": 2}]}})),
+            "config_get" => Ok(json!({"config": {"pool": [{"id": "p1", "repo": "o/r", "platform": "wsl", "enabled": true, "count": 2, "threads_per_runner": 2}]}})),
             _ => Ok(json!({})),
         }))
         .await;
@@ -1275,6 +1275,30 @@ mod tests {
         .await
         .unwrap_err();
         assert!(e.contains("already on that host"));
+    }
+
+    #[test]
+    fn config_json_shape_is_what_the_fleet_code_reads() {
+        // The real serialization names the lists `pool` and `repo` (serde renames), not `pools`/`repos`.
+        let cfg = Config::from_toml(include_str!("../../ar-core/fixtures/reference.toml")).unwrap();
+        let j = serde_json::to_value(&cfg).unwrap();
+        let h = summarize("x", true, &json!({"slots": []}), Some(&j));
+        let ids: Vec<&str> = h["pools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap())
+            .collect();
+        assert!(
+            ids.contains(&"td-linux") && ids.contains(&"smn-win"),
+            "{ids:?}"
+        );
+        let st = RemoteState {
+            config: Some(j),
+            ..Default::default()
+        };
+        assert!(remote_has_pool(&st, "td-win"));
+        assert!(!remote_has_pool(&st, "nope"));
     }
 
     #[test]

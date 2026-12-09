@@ -420,3 +420,19 @@ Sleep/wake:
 - Forge trait with GitHub and DevPlat backends; DevPlat slots run `devplat runner --claim --once` (full claim/finish
   cycle tested against a real DevPlat server). Optional ComputeFabric registration (`[fabric]`, off by default).
 
+## 2026-12-09: multi-host (0.1.6 work)
+
+- New `[[remote]]` hosts, `host=` on every operation, `fleet` / `remote_add` / `remote_remove` / `pool_move`, a GUI Fleet page
+  and `remotes` in `status` (docs/MULTI-HOST.md). Each host keeps its own daemon, config, budget and autostart; the local
+  daemon keeps an ssh tunnel to each remote's loopback API, polls it every 5 s (8 s timeout) and forwards operations.
+  Unreachable remotes are reported, never waited for. Tests cover config validation, forwarding, implicit pool routing,
+  `host=all` merging, an unreachable remote next to a healthy local fleet, and `pool_move` (order, rollback, busy pool, target
+  rejection). Config-shape unit tests now read a frozen `crates/ar-core/fixtures/reference.toml` instead of the live config
+  (three of them were already failing against the Transferd pools).
+- vega-box (Ryzen 5 1600, 6c/12t, 32 GB; shared with other server work) installed: binaries in
+  `%LOCALAPPDATA%\Programs\AutoRunners`, config `H:\ar\autorunners.toml` (budget 8 threads / 16 GB), runner root `H:\ar\tdx-win`,
+  scheduled tasks installed with `autostart --install`. WSL distro `Ubuntu-24.04-CI` bootstrapped with
+  `scripts/wsl-ci-bootstrap.sh` (gh-runner user, no drive mounts) and provisioned (rust stable+nightly, sccache, cargo-audit,
+  cargo-fuzz, runner 2.338.2). Visual Studio 2022 Build Tools with the C++ workload were already present, so `tdx-win` is an
+  msvc pool. All three slots pass their health check; registration waits for a valid `gh` login on vega-box.
+

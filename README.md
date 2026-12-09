@@ -31,6 +31,21 @@ label, the host name, the runner name and the pool's configured labels (`wsl` /
 `msvc`). Both pools on this host were flipped to live on 2026-12-07 after the
 smoke, recovery and interface suites passed (see `docs/PROGRESS.md`).
 
+## Fleet of hosts
+
+One machine can hand CI to another. Every host runs its **own** `autorunnersd` (runners must run where the work
+happens); a host lists the others as `[[remote]]` and reaches each one over an `ssh -N -L` tunnel to its loopback API
+(no firewall rule on either machine). The local daemon then shows every host in `status` (`remotes`), the `fleet`
+operation, the GUI **Fleet** page (F10), REST, MCP and the CLI; accepts `host=<name>` on **every** operation to run it on
+that host (`autorunners pause --host vega-box --pool tdx-win`); merges `status`/`jobs`/`events` with `host=all`; and moves a
+pool between hosts with `pool_move` (checked on the target first, rolled back if it refuses, never cancels a running job).
+An unreachable remote shows as unreachable with its last-known numbers and never blocks the local fleet. Design, config and
+operations: [`docs/MULTI-HOST.md`](docs/MULTI-HOST.md). `scripts/wsl-ci-bootstrap.sh` prepares a fresh Ubuntu WSL distro as a
+confined CI distro on a new host.
+
+Current hosts (2026-12-09): `shivati` (this PC, 16 threads) and `vega-box` (8 threads / 16 GB budget: `td-linux`,
+`tdx-linux`, `tdx-win`, staged and health-checked; they register as soon as `gh` is logged in on that machine).
+
 ## Components
 
 | Crate | Binary | What it is |
