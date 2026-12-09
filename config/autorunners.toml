@@ -31,6 +31,10 @@ mcp_http = true
 a2a = true
 acp_comm = true
 
+# Dynamic thread allocation (docs/THREADS.md). threads_per_runner of every pool is the GUARANTEED MINIMUM of
+# each slot; a slot that is running a job also borrows the threads of idle slots on the same platform (and
+# the spare part of max_threads), shared by pool `priority` (higher = bigger share) up to the pool's
+# `max_threads_per_runner`. "static" pins every slot to its own CPUs for good (the old behaviour).
 [allocation]
 mode = "dynamic"
 tick_secs = 5
