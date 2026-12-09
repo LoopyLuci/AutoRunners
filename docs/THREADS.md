@@ -1,11 +1,61 @@
 # Thread budget and layout
 
+> **Dynamic allocation (default):** `threads_per_runner` is each slot's **guaranteed minimum**. A slot that is
+> running a job borrows the threads idle slots are not using. See "Dynamic allocation" below.
+>
 > **Default since 2026-12-08:** `max_threads = 16`, every pool at `threads_per_runner = 3` (5 runners = 15 threads), leaving more of the host free. The measurements below were taken at the old 20-thread split.
 
-How the 20-thread budget is spent, and why. The numbers in `config/autorunners.toml`
+## Dynamic allocation
+
+`[allocation] mode = "dynamic"` (the default; `"static"` keeps every slot on its own fixed CPUs, as before).
+
+- **Minimum.** Every slot has a *home*: `threads_per_runner` CPUs from the fixed plan below. A busy slot always holds
+  its whole home, so a job never gets fewer threads than the pool promises. `Config::validate` still requires the sum
+  of minimums over all slots to fit `budget.max_threads` (and the Windows/WSL CPU ranges).
+- **Lending.** The home CPUs of every slot that is not running a job (idle, paused, starting) are lent to busy slots
+  **on the same platform**. Windows host CPUs and WSL VM vCPUs are separate pools; a CPU never crosses over.
+  Pools: Windows = host CPU `windows_cpu_base` up to the last host CPU; WSL = vCPUs `0..wsl_vm_processors`.
+- **Spare budget.** `max_threads - sum of minimums` more threads can be used on CPUs that are in nobody's home
+  (inside the platform's pool). Lent CPUs cost nothing, so the distinct CPUs AutoRunners can touch never pass
+  `max_threads` (telemetry `threads_allocated` counts distinct CPUs).
+- **Sharing.** Extra threads are handed out one at a time to the busy slot with the smallest `extra / weight`, where
+  weight = `priority - lowest busy priority + 1`. Equal priorities split evenly; shipped `td-*` = 2 and `smn-*` = 1
+  give td about two thirds of what is lent. A pool's `max_threads_per_runner` (optional) caps one slot; the rest
+  flows on to the others.
+- **Reclaim.** When an idle slot starts a job its home is excluded from every borrower on the next rebalance
+  (at once, not on the next tick), and the borrowers drop exactly those CPUs. CPUs a slot already holds are kept
+  when it still qualifies, so a rebalance moves as few CPUs as possible.
+- **When.** The daemon rebalances on every job start and finish (150 ms debounce) and every
+  `allocation.tick_secs` (5 s). The allocator itself is a pure function (`ar_core::alloc::allocate`, unit-tested).
+
+How it is applied live (a failure is logged as an `alloc` event, the slot keeps its old set, no job is ever
+killed; the retry comes after 30 s):
+
+| Platform | Mechanism |
+| --- | --- |
+| Windows | `SetInformationJobObject` on the slot's running job object: the affinity limit changes and Windows re-pins the running processes. Memory limit and flags stay as they are. |
+| WSL | The slot's systemd scope is started with `AllowedCPUs=` (cgroup v2 `cpuset.cpus`, no `taskset`); `slot.sh cpus` rewrites it with `systemctl set-property --runtime`, falling back to writing `cpuset.cpus` directly. If the VM has no cpuset controller or systemd < 244, the scope falls back to a fixed `taskset` and that slot keeps its minimum (logged). `cpu.max` is not used (CPU weight stays at 60). |
+
+Job environment: `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `NUMBER_OF_PROCESSORS`,
+`MAKEFLAGS` and `AUTORUNNERS_CPUS` are fixed when the runner listener starts, which is before the job arrives. In
+dynamic mode they are sized for what a job starting on that slot would get at that moment (its minimum plus what
+is lendable), not the minimum. The CPU set then follows the load; a job that started big and later loses
+borrowed CPUs is just oversubscribed for a while. Memory limits do not grow with threads: on pools whose
+`memory_mb_per_runner` is tight (the WSL pools) set `max_threads_per_runner` (shipped: 6 for both).
+
+Settings: `allocation` / `allocation_set` operations (`GET`/`PATCH /api/v1/allocation`), the Settings page toggle
+"Thread allocation", pool `priority` and `max_threads_per_runner` through `pool_set` and the Pools page. Switching
+mode restarts idle slots (a running job finishes first); changing a priority or a maximum restarts nothing.
+Telemetry and `status` report per slot `threads` (now) and `threads_min` (reserved); the Slots table shows "now / min".
+Old configs without `[allocation]`, `priority` or `max_threads_per_runner` load unchanged: dynamic, priority 0, no maximum.
+
+## Fixed plan (the minimums)
+
+How the old 20-thread budget was spent, and why (this is also the *home* of each slot in dynamic mode). The numbers in `config/autorunners.toml`
 are validated on every load (`Config::validate`); the unit tests
 `shipped_config_is_valid_and_within_12_to_16_threads` and `plan_has_disjoint_cpus_per_platform`
-pin them.
+pin them; `dynamic_allocation_on_the_shipped_config_keeps_minimums_and_budget` runs the allocator over every
+combination of busy slots.
 
 ## Host and budget
 

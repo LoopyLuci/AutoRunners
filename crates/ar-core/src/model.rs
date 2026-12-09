@@ -53,8 +53,13 @@ pub struct SlotStatus {
     pub n: u32,
     pub state: SlotState,
     pub detail: String,
+    /// The CPUs the slot may use right now (dynamic allocation changes this while it runs).
     pub cpus: String,
+    /// Threads the slot has right now (the size of `cpus`).
     pub threads: u32,
+    /// Threads the slot is guaranteed (the pool's `threads_per_runner`).
+    #[serde(default)]
+    pub threads_min: u32,
     pub memory_limit_mb: u64,
     pub runner_id: Option<u64>,
     pub job: Option<CurrentJob>,
@@ -119,7 +124,7 @@ pub struct Telemetry {
     pub host_threads: u32,
     pub host_mem_used_mb: f64,
     pub host_mem_total_mb: f64,
-    /// Threads AutoRunners slots are allowed to use (sum of affinity sets of running slots).
+    /// Distinct CPUs AutoRunners slots are allowed to use (union of the CPU sets of running slots; never above the budget).
     pub threads_allocated: u32,
     pub thread_budget: u32,
     /// CPU used by runner slots, in threads-worth (100% of one thread = 1.0).
@@ -130,6 +135,21 @@ pub struct Telemetry {
     pub wsl_vm_mem_total_mb: f64,
     pub wsl_vm_mem_avail_mb: f64,
     pub sccache: Vec<SccacheStats>,
+    /// `dynamic` or `static` (`[allocation] mode`).
+    #[serde(default)]
+    pub allocation_mode: String,
+    /// Per slot: threads now against the reserved minimum.
+    #[serde(default)]
+    pub slot_threads: Vec<SlotThreads>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct SlotThreads {
+    pub slot: String,
+    pub pool: String,
+    pub threads: u32,
+    pub threads_min: u32,
+    pub busy: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

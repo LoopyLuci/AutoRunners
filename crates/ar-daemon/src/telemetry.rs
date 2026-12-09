@@ -1,7 +1,7 @@
 //! Telemetry sampler: host CPU/RAM, per-slot CPU (threads-worth) and memory, WSL VM, sccache hit rates.
 use crate::daemon::D;
 use ar_core::config::Platform;
-use ar_core::model::{SccacheStats, SlotState, Telemetry};
+use ar_core::model::{SccacheStats, SlotState, SlotThreads, Telemetry};
 use chrono::Utc;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -119,7 +119,7 @@ pub async fn run(d: D) {
                             st.cpu_percent = threads * 100.0;
                             st.memory_mb = mem as f64 / 1048576.0;
                             st.enforced = if f[3] == "1" && f.len() >= 7 {
-                                Some(format!("cgroup {u}.scope: memory.max {} MB, CPU affinity (taskset) {} , {} processes", f[4].parse::<u64>().map(|x| (x / 1048576).to_string()).unwrap_or(f[4].to_string()), f[5], f[6]))
+                                Some(format!("cgroup {u}.scope: memory.max {} MB, CPU affinity {} , {} processes", f[4].parse::<u64>().map(|x| (x / 1048576).to_string()).unwrap_or(f[4].to_string()), f[5], f[6]))
                             } else {
                                 None
                             };
@@ -129,8 +129,23 @@ pub async fn run(d: D) {
             }
         }
         t.sccache = d.sccache.read().values().cloned().collect();
+        t.allocation_mode = if cfg.allocation.is_dynamic() {
+            "dynamic"
+        } else {
+            "static"
+        }
+        .into();
+        // Distinct CPUs the active slots may use (lent CPUs are counted once, so this never passes the budget).
+        let mut union: std::collections::BTreeSet<(bool, u32)> = Default::default();
         for s in &slots {
             let st = s.status.read();
+            t.slot_threads.push(SlotThreads {
+                slot: st.name.clone(),
+                pool: st.pool.clone(),
+                threads: st.threads,
+                threads_min: st.threads_min,
+                busy: st.state == SlotState::Busy,
+            });
             if !matches!(
                 st.state,
                 SlotState::Stopped
@@ -138,11 +153,13 @@ pub async fn run(d: D) {
                     | SlotState::Quarantined
                     | SlotState::Suspended
             ) {
-                t.threads_allocated += st.threads;
+                let wsl = s.ctx.read().pool.platform == Platform::Wsl;
+                union.extend(s.live.read().iter().map(|c| (wsl, *c)));
             }
             t.runner_cpu_threads += st.cpu_percent / 100.0;
             t.runner_mem_mb += st.memory_mb;
         }
+        t.threads_allocated = union.len() as u32;
         *d.telemetry.write() = t.clone();
         let _ = d.tele_tx.send(t);
         // Clock-jump watchdog lives in power.rs.

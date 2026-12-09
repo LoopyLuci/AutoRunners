@@ -90,6 +90,8 @@ extern "system" {
     fn GetLastError() -> u32;
     fn GetActiveProcessorCount(group: u16) -> u32;
     fn OpenProcess(access: u32, inherit: BOOL, pid: u32) -> HANDLE;
+    #[cfg(test)]
+    fn GetProcessAffinityMask(p: HANDLE, process: *mut usize, system: *mut usize) -> BOOL;
 }
 #[link(name = "powrprof")]
 extern "system" {
@@ -204,6 +206,35 @@ impl Job {
             (e.basic.affinity as u64, e.job_mem as u64, e.basic.flags)
         }
     }
+    /// Change the CPUs the job's processes may run on, live (running processes are re-pinned by Windows).
+    /// All other limits of the job stay as they are.
+    pub fn set_affinity(&self, affinity: u64) -> anyhow::Result<()> {
+        unsafe {
+            let mut e = ExtLimit::default();
+            if QueryInformationJobObject(
+                self.h,
+                9,
+                &mut e as *mut _ as *mut c_void,
+                std::mem::size_of::<ExtLimit>() as u32,
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                anyhow::bail!("QueryInformationJobObject failed ({})", GetLastError());
+            }
+            e.basic.flags |= LIMIT_AFFINITY;
+            e.basic.affinity = affinity as usize;
+            if SetInformationJobObject(
+                self.h,
+                9,
+                &mut e as *mut _ as *mut c_void,
+                std::mem::size_of::<ExtLimit>() as u32,
+            ) == 0
+            {
+                anyhow::bail!("SetInformationJobObject failed ({})", GetLastError());
+            }
+            Ok(())
+        }
+    }
     pub fn pids(&self) -> Vec<u32> {
         unsafe {
             let mut buf = vec![0usize; 2 + 2048];
@@ -314,5 +345,55 @@ pub fn register_power(cb: PowerCb) -> anyhow::Result<()> {
             anyhow::bail!("PowerRegisterSuspendResumeNotification failed ({r})");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The affinity Windows reports for a process (what it may actually run on).
+    fn process_affinity(pid: u32) -> u64 {
+        unsafe {
+            let p = OpenProcess(0x1000, 0, pid);
+            assert!(!p.is_null(), "OpenProcess failed");
+            let (mut a, mut sys) = (0usize, 0usize);
+            let ok = GetProcessAffinityMask(p, &mut a, &mut sys);
+            CloseHandle(p);
+            assert!(ok != 0, "GetProcessAffinityMask failed");
+            a as u64
+        }
+    }
+
+    #[test]
+    fn job_affinity_can_be_changed_live() {
+        let name = format!(r"Local\AutoRunners-test-{}", std::process::id());
+        let job = Job::new(&name, 0b0011, 512 << 20).unwrap();
+        let mut ch = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        job.assign_pid(ch.id()).unwrap();
+        let (aff, mem, flags) = job.limits();
+        assert_eq!(aff, 0b0011);
+        assert_eq!(process_affinity(ch.id()), 0b0011);
+        job.set_affinity(0b1100).unwrap();
+        let (aff2, mem2, flags2) = job.limits();
+        assert_eq!(aff2, 0b1100);
+        assert_eq!(
+            (mem2, flags2),
+            (mem, flags),
+            "other limits must be untouched"
+        );
+        assert_eq!(
+            process_affinity(ch.id()),
+            0b1100,
+            "running process was re-pinned"
+        );
+        job.set_affinity(0b1111).unwrap();
+        assert_eq!(process_affinity(ch.id()), 0b1111);
+        job.terminate();
+        let _ = ch.wait();
     }
 }

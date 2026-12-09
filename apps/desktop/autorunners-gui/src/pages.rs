@@ -40,6 +40,11 @@ impl GuiApp {
             let distro = api::txt(&pool["distro"]);
             let count = pool["count"].as_u64().unwrap_or(0);
             let threads = pool["threads_per_runner"].as_u64().unwrap_or(0);
+            let cur_alloc = (
+                pool["priority"].as_i64().unwrap_or(0) as i32,
+                pool["max_threads_per_runner"].as_u64().unwrap_or(0) as u32,
+            );
+            let (mut prio, mut maxt) = *self.alloc_sel.entry(pool_id.clone()).or_insert(cur_alloc);
             let mem = api::fmt_mb(api::num(&pool["memory_mb_per_runner"]));
             let sccache_on = pool["sccache"].as_bool().unwrap_or(false);
             let port = pool["sccache_port"].as_u64().unwrap_or(0);
@@ -60,7 +65,7 @@ impl GuiApp {
                 });
                 ui.label(
                     egui::RichText::new(format!(
-                        "{repo} · {platform}{} · {count} × {threads} threads · {mem} per slot · sccache {}",
+                        "{repo} · {platform}{} · {count} × {threads} threads minimum · {mem} per slot · sccache {}",
                         if distro.is_empty() {
                             String::new()
                         } else {
@@ -158,6 +163,33 @@ impl GuiApp {
                         });
                     }
                 });
+                ui.horizontal(|ui| {
+                    ui.label("Thread priority:");
+                    ui.add(egui::DragValue::new(&mut prio).range(-100..=100));
+                    ui.label("Max threads per slot:");
+                    ui.add(egui::DragValue::new(&mut maxt).range(0..=64));
+                    ui.label(
+                        egui::RichText::new("(0 = no maximum)").small().color(MUTED),
+                    );
+                    self.alloc_sel.insert(pool_id.clone(), (prio, maxt));
+                    if ui
+                        .add_enabled(en && (prio, maxt) != cur_alloc, egui::Button::new("Apply"))
+                        .clicked()
+                    {
+                        self.run_op(
+                            &format!("Pool {pool_id} thread allocation"),
+                            "pool_set",
+                            json!({"pool": pool_id, "priority": prio, "max_threads_per_runner": maxt}),
+                        );
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(
+                        "Threads per slot above are the guaranteed minimum; with dynamic allocation a busy slot also borrows idle slots' threads, higher priority first.",
+                    )
+                    .small()
+                    .color(MUTED),
+                );
             });
             ui.add_space(8.0);
         }
@@ -345,6 +377,7 @@ impl GuiApp {
                         "job",
                         "recovery",
                         "power",
+                        "alloc",
                         "config",
                         "interface",
                         "error",
@@ -666,6 +699,8 @@ impl GuiApp {
             });
         });
         ui.add_space(10.0);
+        self.allocation_group(ui);
+        ui.add_space(10.0);
         self.fabric_group(ui);
         ui.add_space(10.0);
         ui.group(|ui| {
@@ -686,6 +721,41 @@ impl GuiApp {
                 self.fetch_status_now();
                 self.fetch_secondary_now();
             }
+        });
+    }
+
+    /// Settings: dynamic thread allocation on/off (the minimums stay guaranteed either way).
+    fn allocation_group(&mut self, ui: &mut egui::Ui) {
+        let t = self
+            .status
+            .as_ref()
+            .map(|s| s["telemetry"].clone())
+            .unwrap_or(Value::Null);
+        let mode = api::txt(&t["allocation_mode"]);
+        ui.group(|ui| {
+            ui.label(egui::RichText::new("Thread allocation").strong().size(15.0));
+            let mut on = mode != "static";
+            if ui
+                .add_enabled(
+                    !self.op_busy && !mode.is_empty(),
+                    egui::Checkbox::new(&mut on, "Dynamic: busy slots borrow the threads idle slots are not using"),
+                )
+                .changed()
+            {
+                self.run_op(
+                    "Thread allocation",
+                    "allocation_set",
+                    json!({"mode": if on { "dynamic" } else { "static" }}),
+                );
+            }
+            ui.label(
+                egui::RichText::new(format!(
+                    "Mode: {}. Every slot keeps at least its pool's threads per runner either way. Switching restarts idle slots (a running job finishes first). Static pins each slot to its own CPUs for good.",
+                    if mode.is_empty() { "unknown" } else { &mode }
+                ))
+                .small()
+                .color(MUTED),
+            );
         });
     }
 

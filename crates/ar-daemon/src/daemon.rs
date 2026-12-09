@@ -52,6 +52,12 @@ pub struct Slot {
     /// until a resume (or manual health check) clears it.
     pub infra_quarantine: AtomicBool,
     pub cpu_prev: Mutex<(i64, std::time::Instant)>,
+    /// The CPUs the slot holds right now (its home when idle; more while busy under dynamic allocation).
+    pub live: RwLock<Vec<u32>>,
+    /// The running WSL listener was started with cpuset pinning, so its CPUs can change while it runs.
+    pub pin_dynamic: AtomicBool,
+    /// The last failed attempt to re-pin the slot (message, when): logged once, retried after 30 s.
+    pub apply_fail: Mutex<Option<(String, std::time::Instant)>>,
     #[cfg(windows)]
     pub job: Mutex<Option<Arc<crate::win::Job>>>,
 }
@@ -77,6 +83,9 @@ pub struct Daemon {
     pub tele_tx: tokio::sync::broadcast::Sender<Telemetry>,
     pub sccache: RwLock<BTreeMap<String, SccacheStats>>,
     pub fabric: crate::fabric::Fabric,
+    /// Wakes the allocation loop: a slot started or finished a job, or the allocation settings changed.
+    pub rebalance_now: Notify,
+    alloc_lock: tokio::sync::Mutex<()>,
 }
 
 pub type D = Arc<Daemon>;
@@ -161,6 +170,8 @@ impl Daemon {
             tele_tx: ttx,
             sccache: RwLock::new(sccache_seed),
             fabric: Default::default(),
+            rebalance_now: Notify::new(),
+            alloc_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -185,6 +196,8 @@ impl Daemon {
             host: cfg.host.name.clone(),
             runner_version: cfg.host.runner_version.clone(),
             min_free_gb: cfg.health.min_free_disk_gb,
+            dynamic: cfg.allocation.is_dynamic(),
+            env_cpus: None,
             devplat: crate::backend::DevplatCtx::for_pool(cfg, cfg.pool(&p.pool).unwrap()),
         }
     }
@@ -213,19 +226,26 @@ impl Daemon {
                 }
                 Some(c) => {
                     let old = s.ctx.read().clone();
-                    if old.plan != c.plan
-                        || old.pool != c.pool
+                    // Priority and the thread maximum only steer the allocator: no restart for them.
+                    let mut old_core = old.pool.clone();
+                    old_core.priority = c.pool.priority;
+                    old_core.max_threads_per_runner = c.pool.max_threads_per_runner;
+                    let restart = old.plan != c.plan
+                        || old_core != c.pool
                         || old.devplat != c.devplat
                         || old.runner_version != c.runner_version
-                    {
+                        || old.dynamic != c.dynamic;
+                    if old.pool != c.pool || old.dynamic != c.dynamic || old.plan != c.plan {
                         *s.ctx.write() = c.clone();
                         {
                             let mut st = s.status.write();
-                            st.cpus = ar_core::config::cpu_list(&c.plan.cpus);
-                            st.threads = c.threads();
+                            st.threads_min = c.threads();
                             st.memory_limit_mb = c.plan.memory_mb;
                             st.mode = format!("{:?}", c.pool.mode).to_lowercase();
                         }
+                    }
+                    if restart {
+                        self.set_live(&s, c.plan.cpus.clone());
                         self.ev("config", "info", Some(&n), format!("slot settings changed (cpus {}, {} MB, {:?}); it restarts after its current job", ar_core::config::cpu_list(&c.plan.cpus), c.plan.memory_mb, c.pool.mode));
                         // Re-register with the new settings once idle (drain keeps a running job alive).
                         if *s.desired.borrow() == Desired::Run {
@@ -245,55 +265,247 @@ impl Daemon {
             if slots.contains_key(&n) {
                 continue;
             }
-            let (tx, _) = watch::channel(initial);
-            let st = SlotStatus {
-                name: n.clone(),
-                pool: c.pool.id.clone(),
-                repo: c.pool.repo.clone(),
-                platform: format!("{:?}", c.pool.platform).to_lowercase(),
-                mode: format!("{:?}", c.pool.mode).to_lowercase(),
-                n: c.plan.n,
-                state: SlotState::Stopped,
-                detail: String::new(),
-                cpus: ar_core::config::cpu_list(&c.plan.cpus),
-                threads: c.threads(),
-                memory_limit_mb: c.plan.memory_mb,
-                runner_id: None,
-                job: None,
-                health: None,
-                jobs_done: done_counts.get(&n).copied().unwrap_or(0),
-                infra_failures_in_row: 0,
-                cpu_percent: 0.0,
-                memory_mb: 0.0,
-                since: Utc::now(),
-                enforced: None,
-            };
-            let s = Arc::new(Slot {
-                ctx: RwLock::new(c),
-                status: RwLock::new(st),
-                desired: tx,
-                health_now: Notify::new(),
-                health_full: AtomicBool::new(true),
-                infra_quarantine: AtomicBool::new(false),
-                cpu_prev: Mutex::new((0, std::time::Instant::now())),
-                #[cfg(windows)]
-                job: Mutex::new(None),
-            });
+            let s = Self::new_slot(c, initial, done_counts.get(&n).copied().unwrap_or(0));
             slots.insert(n.clone(), s.clone());
             let d = self.clone();
             tokio::spawn(async move {
                 d.slot_main(s).await;
             });
         }
+        drop(slots);
+        self.rebalance_now.notify_one();
+    }
+
+    /// A slot in its first state (stopped), before its task starts.
+    fn new_slot(c: SlotCtx, initial: Desired, jobs_done: u64) -> Arc<Slot> {
+        let n = c.plan.name.clone();
+        let (tx, _) = watch::channel(initial);
+        let st = SlotStatus {
+            name: n.clone(),
+            pool: c.pool.id.clone(),
+            repo: c.pool.repo.clone(),
+            platform: format!("{:?}", c.pool.platform).to_lowercase(),
+            mode: format!("{:?}", c.pool.mode).to_lowercase(),
+            n: c.plan.n,
+            state: SlotState::Stopped,
+            detail: String::new(),
+            cpus: ar_core::config::cpu_list(&c.plan.cpus),
+            threads: c.threads(),
+            threads_min: c.threads(),
+            memory_limit_mb: c.plan.memory_mb,
+            runner_id: None,
+            job: None,
+            health: None,
+            jobs_done,
+            infra_failures_in_row: 0,
+            cpu_percent: 0.0,
+            memory_mb: 0.0,
+            since: Utc::now(),
+            enforced: None,
+        };
+        Arc::new(Slot {
+            live: RwLock::new(c.plan.cpus.clone()),
+            pin_dynamic: AtomicBool::new(false),
+            apply_fail: Mutex::new(None),
+            ctx: RwLock::new(c),
+            status: RwLock::new(st),
+            desired: tx,
+            health_now: Notify::new(),
+            health_full: AtomicBool::new(true),
+            infra_quarantine: AtomicBool::new(false),
+            cpu_prev: Mutex::new((0, std::time::Instant::now())),
+            #[cfg(windows)]
+            job: Mutex::new(None),
+        })
+    }
+
+    /// Record the CPUs a slot holds now (status shows them).
+    fn set_live(&self, s: &Slot, cpus: Vec<u32>) {
+        let mut st = s.status.write();
+        st.cpus = ar_core::config::cpu_list(&cpus);
+        st.threads = cpus.len() as u32;
+        drop(st);
+        *s.live.write() = cpus;
+    }
+
+    /// The CPU set every slot should hold now. Static mode: each slot's own CPUs. Dynamic: the allocator, from the
+    /// slots that are running a job (plus `assume_busy`, to ask what a job starting on that slot would get).
+    pub fn alloc_targets(&self, assume_busy: Option<&str>) -> BTreeMap<String, Vec<u32>> {
+        let cfg = self.cfg.read();
+        let mut reqs = vec![];
+        let mut prev = BTreeMap::new();
+        for (name, s) in self.slots.read().iter() {
+            let ctx = s.ctx.read();
+            reqs.push(ar_core::alloc::SlotReq {
+                id: name.clone(),
+                platform: ctx.pool.platform,
+                busy: s.status.read().state == SlotState::Busy
+                    || assume_busy == Some(name.as_str()),
+                priority: ctx.pool.priority,
+                max: ctx.pool.max_threads_per_runner,
+                home: ctx.plan.cpus.clone(),
+            });
+            prev.insert(name.clone(), s.live.read().clone());
+        }
+        if !cfg.allocation.is_dynamic() {
+            return reqs.into_iter().map(|r| (r.id, r.home)).collect();
+        }
+        ar_core::alloc::allocate(
+            &reqs,
+            &ar_core::alloc::cpu_pools(&cfg, self.host_cpus),
+            cfg.budget.max_threads,
+            &prev,
+        )
+    }
+
+    /// The copy of a slot's context a listener is started with: pinned to the slot's home (nothing runs yet, the
+    /// slot lends everything else), and with the job environment (`CARGO_BUILD_JOBS`, ...) sized for what a job
+    /// starting on this slot would get right now. The listener's environment cannot change once it runs, so this
+    /// is the figure for a job that starts in the next moments; the CPU set follows the load live.
+    fn launch_ctx(&self, s: &Slot, ctx: &SlotCtx) -> SlotCtx {
+        let mut c = ctx.clone();
+        c.env_cpus = if ctx.dynamic {
+            self.alloc_targets(Some(&ctx.plan.name))
+                .remove(&ctx.plan.name)
+        } else {
+            None
+        };
+        s.pin_dynamic.store(ctx.dynamic, Ordering::SeqCst);
+        self.set_live(s, ctx.plan.cpus.clone());
+        c
+    }
+
+    /// Re-pin one running slot. Windows: the job object's affinity. WSL: the scope's cpuset.
+    async fn apply_cpus(&self, s: &Slot, ctx: &SlotCtx, want: &[u32]) -> Result<()> {
+        match ctx.pool.platform {
+            ar_core::config::Platform::Windows => {
+                #[cfg(windows)]
+                {
+                    let j = s
+                        .job
+                        .lock()
+                        .clone()
+                        .ok_or_else(|| anyhow::anyhow!("no job object yet"))?;
+                    j.set_affinity(ar_core::config::affinity_mask(want))
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (s, want);
+                    anyhow::bail!("windows pools need Windows")
+                }
+            }
+            ar_core::config::Platform::Wsl => backend::wsl_set_cpus(ctx, want).await,
+        }
+    }
+
+    /// Recompute every slot's CPU set and apply the differences live. A failure is logged and the slot keeps
+    /// its old set; a job is never stopped for it.
+    pub async fn rebalance(self: &Arc<Self>) {
+        let _g = self.alloc_lock.lock().await;
+        let targets = self.alloc_targets(None);
+        let mut work = vec![];
+        for s in self.slots.read().values().cloned() {
+            let ctx = s.ctx.read().clone();
+            let Some(want) = targets.get(&ctx.plan.name).cloned() else {
+                continue;
+            };
+            let cur = s.live.read().clone();
+            let active = matches!(s.status.read().state, SlotState::Idle | SlotState::Busy);
+            if !active {
+                // No listener, nothing to re-pin: the next start pins to the home set.
+                if cur != ctx.plan.cpus {
+                    self.set_live(&s, ctx.plan.cpus.clone());
+                }
+                continue;
+            }
+            if want == cur {
+                continue;
+            }
+            // A WSL listener started with a fixed taskset pin keeps it until it restarts.
+            if ctx.pool.platform == ar_core::config::Platform::Wsl
+                && !s.pin_dynamic.load(Ordering::SeqCst)
+            {
+                continue;
+            }
+            if let Some((_, t)) = s.apply_fail.lock().as_ref() {
+                if t.elapsed() < Duration::from_secs(30) {
+                    continue;
+                }
+            }
+            work.push((s, ctx, want, cur));
+        }
+        // Slots that give CPUs up first, so two busy slots never share one for longer than needed.
+        work.sort_by_key(|(_, _, w, c)| w.len() as i64 - c.len() as i64);
+        for (s, ctx, want, cur) in work {
+            let name = ctx.plan.name.clone();
+            match self.apply_cpus(&s, &ctx, &want).await {
+                Ok(()) => {
+                    *s.apply_fail.lock() = None;
+                    self.evd(
+                        "alloc",
+                        "info",
+                        Some(&name),
+                        format!(
+                            "threads {} -> {} (min {}): cpus {}",
+                            cur.len(),
+                            want.len(),
+                            ctx.plan.cpus.len(),
+                            ar_core::config::cpu_list(&want)
+                        ),
+                        json!({"from": cur, "to": want}),
+                    );
+                    self.set_live(&s, want);
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    let mut f = s.apply_fail.lock();
+                    let new = f.as_ref().map(|(m, _)| m != &msg).unwrap_or(true);
+                    *f = Some((msg.clone(), std::time::Instant::now()));
+                    drop(f);
+                    if new {
+                        self.ev(
+                            "alloc",
+                            "warn",
+                            Some(&name),
+                            format!(
+                                "could not change CPUs to {} (keeping {}): {msg}",
+                                ar_core::config::cpu_list(&want),
+                                ar_core::config::cpu_list(&cur)
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rebalance at every job start/finish (via `rebalance_now`) and every `[allocation] tick_secs`.
+    pub async fn alloc_loop(self: Arc<Self>) {
+        loop {
+            let secs = self.cfg.read().allocation.tick_secs.max(1);
+            tokio::select! {
+                _ = self.rebalance_now.notified() => { tokio::time::sleep(Duration::from_millis(150)).await; }
+                _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
+            }
+            if !self.suspended.load(Ordering::SeqCst) {
+                self.rebalance().await;
+            }
+        }
     }
 
     fn set(&self, s: &Slot, st: SlotState, detail: impl Into<String>) {
         let detail = detail.into();
         let mut x = s.status.write();
+        let was_busy = x.state == SlotState::Busy;
         if x.state != st || x.detail != detail {
             x.state = st;
             x.detail = detail;
             x.since = Utc::now();
+        }
+        let now_busy = x.state == SlotState::Busy;
+        drop(x);
+        if was_busy != now_busy {
+            self.rebalance_now.notify_one();
         }
     }
 
@@ -548,7 +760,7 @@ impl Daemon {
             {
                 return true;
             }
-            let mut r = match backend::spawn(ctx).await {
+            let mut r = match backend::spawn(&self.launch_ctx(s, ctx)).await {
                 Ok(r) => r,
                 Err(e) => {
                     self.ev(
@@ -697,7 +909,7 @@ impl Daemon {
     /// Runs the listener until its one job finishes (or we stop it). Returns false on an abnormal exit.
     async fn run_once(&self, s: &Arc<Slot>, ctx: &SlotCtx, gen: u64) -> bool {
         let name = ctx.plan.name.clone();
-        let mut r = match backend::spawn(ctx).await {
+        let mut r = match backend::spawn(&self.launch_ctx(s, ctx)).await {
             Ok(r) => r,
             Err(e) => {
                 self.ev(
@@ -1291,5 +1503,164 @@ mod streak_tests {
     #[test]
     fn zero_disables_quarantine() {
         assert_eq!(infra_streak(9, false, 0), (10, false));
+    }
+}
+
+/// The allocator wired to real slots: a real Daemon, real Windows job objects holding real processes.
+#[cfg(all(test, windows))]
+mod alloc_live_tests {
+    use super::*;
+    use ar_core::config::AllocMode;
+
+    fn popcount(m: u64) -> usize {
+        m.count_ones() as usize
+    }
+
+    #[tokio::test]
+    async fn busy_slots_borrow_idle_cpus_live_and_hand_them_back() {
+        let mut cfg = Config::from_toml(include_str!("../../../config/autorunners.toml")).unwrap();
+        cfg.budget.windows_cpu_base = 0;
+        let tmp = tempfile::tempdir().unwrap();
+        let d = Daemon::new(
+            cfg.clone(),
+            tmp.path().join("c.toml"),
+            tmp.path().into(),
+            "t".into(),
+        );
+        if d.host_cpus < 12 {
+            return; // needs room for two 3-thread homes plus something to borrow
+        }
+        let mut kids = vec![];
+        let mut procs = vec![];
+        for p in plan(&cfg) {
+            let ctx = d.ctx_for(&cfg, &p);
+            let s = Daemon::new_slot(ctx, Desired::Run, 0);
+            if cfg.pool(&p.pool).unwrap().platform != ar_core::config::Platform::Windows {
+                // WSL slots exist but are not running: they lend their threads and are never re-pinned.
+                d.slots.write().insert(p.name.clone(), s);
+                continue;
+            }
+            let job = Arc::new(
+                crate::win::Job::new(
+                    &format!(
+                        r"Local\AutoRunners-livetest-{}-{}",
+                        std::process::id(),
+                        p.name
+                    ),
+                    ar_core::config::affinity_mask(&p.cpus),
+                    512 << 20,
+                )
+                .unwrap(),
+            );
+            let ch = std::process::Command::new("ping")
+                .args(["-n", "60", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            job.assign_pid(ch.id()).unwrap();
+            kids.push(job.clone());
+            procs.push(ch);
+            *s.job.lock() = Some(job);
+            s.status.write().state = SlotState::Idle;
+            d.slots.write().insert(p.name.clone(), s);
+        }
+        assert_eq!(kids.len(), 2);
+        let td = d.slots.read()["ar-shivati-td-win-1"].clone();
+        let smn = d.slots.read()["ar-shivati-smn-win-1"].clone();
+        let aff = |s: &Slot| popcount(s.job.lock().as_ref().unwrap().limits().0);
+
+        // Nothing busy: everyone stays on their minimum.
+        d.rebalance().await;
+        assert_eq!((aff(&td), aff(&smn)), (3, 3));
+
+        // td-win runs a job: it borrows smn-win's idle threads and the spare one (3 + 3 + 1), live.
+        td.status.write().state = SlotState::Busy;
+        d.rebalance().await;
+        assert_eq!(aff(&td), 7);
+        assert_eq!(td.status.read().threads, 7);
+        assert_eq!(td.status.read().threads_min, 3);
+        assert_eq!(aff(&smn), 3, "the idle slot keeps its own set");
+        let td_mask = td.job.lock().as_ref().unwrap().limits().0;
+
+        // smn-win gets a job: it has its 3 back at once, td-win lost exactly those.
+        smn.status.write().state = SlotState::Busy;
+        d.rebalance().await;
+        let (a, b) = (
+            td.job.lock().as_ref().unwrap().limits().0,
+            smn.job.lock().as_ref().unwrap().limits().0,
+        );
+        assert_eq!(a & b, 0, "busy slots never share a CPU");
+        assert!(popcount(b) >= 3 && popcount(a) >= 3);
+        assert!(b & 0b111000 == 0b111000, "smn-win has its home back: {b:b}");
+        assert_eq!(a & 0b111000, 0);
+        assert!(
+            popcount(a) + popcount(b) <= 7,
+            "budget: 6 minimum + 1 spare"
+        );
+        assert_ne!(a, td_mask);
+
+        // Static mode: everything returns to the fixed split.
+        d.cfg.write().allocation.mode = AllocMode::Static;
+        d.rebalance().await;
+        assert_eq!((aff(&td), aff(&smn)), (3, 3));
+        assert_eq!(td.status.read().cpus, "0-2");
+        assert_eq!(smn.status.read().cpus, "3-5");
+
+        // A failing apply keeps the old set and never panics: drop the job object of one slot.
+        d.cfg.write().allocation.mode = AllocMode::Dynamic;
+        *td.job.lock() = None;
+        td.status.write().state = SlotState::Busy;
+        smn.status.write().state = SlotState::Idle;
+        d.rebalance().await;
+        assert_eq!(td.status.read().threads, 3, "old set kept");
+        assert!(td.apply_fail.lock().is_some());
+        for j in kids {
+            j.terminate();
+        }
+        for mut c in procs {
+            let _ = c.wait();
+        }
+    }
+
+    #[test]
+    fn targets_follow_the_mode_and_launch_env_sees_what_a_job_would_get() {
+        let cfg = Config::from_toml(include_str!("../../../config/autorunners.toml")).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let d = Daemon::new(
+            cfg.clone(),
+            tmp.path().join("c.toml"),
+            tmp.path().into(),
+            "t".into(),
+        );
+        for p in plan(&cfg) {
+            let s = Daemon::new_slot(d.ctx_for(&cfg, &p), Desired::Run, 0);
+            s.status.write().state = SlotState::Idle;
+            d.slots.write().insert(p.name.clone(), s);
+        }
+        let homes: BTreeMap<_, _> = plan(&cfg).into_iter().map(|p| (p.name, p.cpus)).collect();
+        // All idle: the sets are the homes.
+        assert_eq!(d.alloc_targets(None), homes);
+        // A job starting on td-linux-1 would see more than its minimum in its environment.
+        let s = d.slots.read()["ar-shivati-td-linux-1"].clone();
+        let ctx = s.ctx.read().clone();
+        let lc = d.launch_ctx(&s, &ctx);
+        let n = lc.env()["CARGO_BUILD_JOBS"].parse::<u32>().unwrap();
+        assert!(
+            n > 3 && n <= 6,
+            "{n}: borrows idle WSL threads, capped by max_threads_per_runner"
+        );
+        assert_eq!(
+            lc.plan.cpus, ctx.plan.cpus,
+            "the pin itself stays the home set"
+        );
+        assert!(lc.dynamic && backend::wsl_pin(&lc).starts_with("cg:"));
+        // Static mode: today's behaviour exactly.
+        d.cfg.write().allocation.mode = ar_core::config::AllocMode::Static;
+        let mut ctx = ctx;
+        ctx.dynamic = false;
+        let lc = d.launch_ctx(&s, &ctx);
+        assert_eq!(lc.env()["CARGO_BUILD_JOBS"], "3");
+        assert_eq!(backend::wsl_pin(&lc), "0-2");
+        assert_eq!(d.alloc_targets(None), homes);
     }
 }

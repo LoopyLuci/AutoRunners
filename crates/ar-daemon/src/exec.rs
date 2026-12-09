@@ -1,6 +1,6 @@
 //! The one dispatcher behind every interface. REST, /api/v1/ops, the CLI, MCP, A2A and both ACPs call `execute`.
 use crate::daemon::{Desired, D};
-use ar_core::config::{Config, Mode, Pool, Repo};
+use ar_core::config::{AllocMode, Config, Mode, Pool, Repo};
 use serde_json::{json, Value};
 
 pub type R = Result<Value, String>;
@@ -210,6 +210,14 @@ pub async fn execute(d: &D, op: &str, p: Value) -> R {
                 pl.threads_per_runner = v as u32;
                 what.push(format!("threads_per_runner={v}"));
             }
+            if let Some(v) = p.get("priority").and_then(|v| v.as_i64()) {
+                pl.priority = v.clamp(-1000, 1000) as i32;
+                what.push(format!("priority={v}"));
+            }
+            if let Some(v) = u(&p, "max_threads_per_runner") {
+                pl.max_threads_per_runner = if v == 0 { None } else { Some(v as u32) };
+                what.push(format!("max_threads_per_runner={v}"));
+            }
             if let Some(v) = u(&p, "memory_mb_per_runner") {
                 pl.memory_mb_per_runner = v;
                 what.push(format!("memory_mb_per_runner={v}"));
@@ -414,6 +422,33 @@ pub async fn execute(d: &D, op: &str, p: Value) -> R {
             }
             apply(d, c, "interfaces changed")
         }
+        "allocation" => {
+            let a = d.cfg.read().allocation.clone();
+            let t = d.telemetry.read().clone();
+            Ok(
+                json!({"mode": a.mode, "tick_secs": a.tick_secs, "thread_budget": t.thread_budget, "threads_allocated": t.threads_allocated, "slots": t.slot_threads}),
+            )
+        }
+        "allocation_set" => {
+            let mut c = d.cfg.read().clone();
+            let mut what = vec![];
+            if let Some(v) = s(&p, "mode") {
+                c.allocation.mode = match v {
+                    "dynamic" => AllocMode::Dynamic,
+                    "static" => AllocMode::Static,
+                    _ => return Err("mode must be dynamic or static".into()),
+                };
+                what.push(format!("mode={v}"));
+            }
+            if let Some(v) = u(&p, "tick_secs") {
+                c.allocation.tick_secs = v;
+                what.push(format!("tick_secs={v}"));
+            }
+            if what.is_empty() {
+                return Err("nothing to change".into());
+            }
+            apply(d, c, &format!("allocation: {}", what.join(", ")))
+        }
         "fabric" => Ok(serde_json::to_value(d.fabric.snapshot(&d.cfg.read().fabric)).unwrap()),
         "fabric_set" => {
             let mut c = d.cfg.read().clone();
@@ -493,6 +528,8 @@ pub async fn execute(d: &D, op: &str, p: Value) -> R {
                 host: cfg.host.name.clone(),
                 runner_version: cfg.host.runner_version.clone(),
                 min_free_gb: cfg.health.min_free_disk_gb,
+                dynamic: false,
+                env_cpus: None,
                 devplat: crate::backend::DevplatCtx::for_pool(&cfg, &pl),
             };
             d.ev("lifecycle", "info", None, format!("provisioning pool {id}"));

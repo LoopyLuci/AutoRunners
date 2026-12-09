@@ -13,6 +13,14 @@ windows_cpu_base = 12
 wsl_vm_processors = 12
 wsl_vm_memory_mb = 8192
 
+# Dynamic thread allocation (docs/THREADS.md). threads_per_runner of every pool is the GUARANTEED MINIMUM of
+# each slot; a slot that is running a job also borrows the threads of idle slots on the same platform (and
+# the spare part of max_threads), shared by pool `priority` (higher = bigger share) up to the pool's
+# `max_threads_per_runner`. "static" pins every slot to its own CPUs for good (the old behaviour).
+[allocation]
+mode = "dynamic"
+tick_secs = 5
+
 [recovery]
 auto_rerun = true
 max_run_attempts = 3
@@ -54,6 +62,8 @@ enabled = true
 mode = "live"
 count = 2
 threads_per_runner = 3
+priority = 2
+max_threads_per_runner = 6
 memory_mb_per_runner = 2560
 labels = ["wsl"]
 root = "/home/gh-runner/ar/td-linux"
@@ -73,6 +83,7 @@ enabled = true
 mode = "live"
 count = 1
 threads_per_runner = 3
+priority = 2
 memory_mb_per_runner = 8192
 labels = ["msvc"]
 root = 'C:\ar\td-win'
@@ -90,6 +101,8 @@ enabled = true
 mode = "live"
 count = 1
 threads_per_runner = 3
+priority = 1
+max_threads_per_runner = 6
 memory_mb_per_runner = 2560
 labels = ["wsl"]
 root = "/home/gh-runner/ar/smn-linux"
@@ -111,6 +124,7 @@ enabled = true
 mode = "live"
 count = 1
 threads_per_runner = 3
+priority = 1
 memory_mb_per_runner = 8192
 labels = ["msvc"]
 root = 'C:\ar\smn-win'

@@ -166,6 +166,7 @@ fn main() -> anyhow::Result<()> {
             }
         }
         tokio::spawn(telemetry::run(d.clone()));
+        tokio::spawn(d.clone().alloc_loop());
         power::start(d.clone());
         tokio::spawn(fabric::run(d.clone()));
         let d2 = d.clone();

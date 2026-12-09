@@ -16,6 +16,10 @@ rationale and measurements):
 - `smn-linux` (SmartMoneyNinja): 1 slot x 4 vCPU (8-11) in `td-ci`, 2560 MB cap (CodeQL held to 2048 MB).
 - `td-win` (TransferDaemon): 1 slot x 4 host CPUs (12-15), 8 GB job limit.
 - `smn-win` (SmartMoneyNinja): 1 slot x 4 host CPUs (16-19), 8 GB job limit, Python 3.12 first on PATH.
+
+Thread counts per slot are guaranteed minimums. With `[allocation] mode = "dynamic"` (the default) a slot running a
+job also borrows the threads of idle slots on the same platform, shared by pool `priority`; `mode = "static"` keeps
+every slot on its own fixed CPUs. Details in `docs/THREADS.md`.
 - Total: 20 threads / 24064 MB of limits, inside the 20-thread / 24576 MB budget.
 - DevPlat repos (`forge = "devplat"`) can have pools of their own; see "Forges: GitHub and DevPlat".
 

@@ -138,6 +138,8 @@ pub struct GuiApp {
     rerun_result: Option<String>,
     stop_pool: String,
     mode_sel: BTreeMap<String, String>,
+    /// Pool id -> (priority, max threads per slot; 0 = none) being edited on the Pools page.
+    alloc_sel: BTreeMap<String, (i32, u32)>,
     /// The ComputeFabric url and token file being edited; filled from the daemon's status the first time it arrives.
     fabric_edit: Option<(String, String)>,
 }
@@ -217,6 +219,7 @@ impl GuiApp {
             rerun_result: None,
             stop_pool: String::new(),
             mode_sel: BTreeMap::new(),
+            alloc_sel: BTreeMap::new(),
             fabric_edit: None,
         };
         app.fetch_status_now();
@@ -369,6 +372,10 @@ impl GuiApp {
                                     Some(serde_json::to_string_pretty(&v).unwrap_or_default());
                             }
                             self.toast(format!("{label}: done"), false);
+                            if label.starts_with("Pool ") || label.starts_with("Thread allocation")
+                            {
+                                self.fetch_secondary_now();
+                            }
                         }
                         Err(e) => self.toast(format!("{label}: {e}"), true),
                     }
@@ -781,7 +788,7 @@ impl GuiApp {
                             "State",
                             "Runner ID",
                             "CPUs",
-                            "Threads",
+                            "Threads now/min",
                             "Mem limit",
                             "Current job",
                             "Health",
@@ -817,7 +824,15 @@ impl GuiApp {
                                     .unwrap_or_else(|| "—".into()),
                             );
                             ui.label(api::txt(&s["cpus"]));
-                            ui.label(format!("{}", s["threads"]));
+                            ui.label(format!(
+                                "{} / {}",
+                                s["threads"],
+                                if s["threads_min"].is_null() {
+                                    &s["threads"]
+                                } else {
+                                    &s["threads_min"]
+                                }
+                            ));
                             ui.label(api::fmt_mb(api::num(&s["memory_limit_mb"])));
                             let job = if s["job"].is_null() {
                                 "—".to_string()

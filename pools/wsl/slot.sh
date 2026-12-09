@@ -5,6 +5,9 @@
 #   slot.sh config  <user> <slotdir> <url> <name> <labels> <nodefault:0|1>   (reads the registration token on stdin)
 #   slot.sh run     <unit> <user> <slotdir> <cpus> <mem_mb> <swap_mb> [command args...]   (default command: ./run.sh)
 #   (prepare takes "-" instead of <runner-tgz> for DevPlat slots, which have no GitHub runner package)
+#   (<cpus> "cg:<list>" pins through the scope's cpuset (AllowedCPUs) so `cpus` can change it live; a plain list
+#    pins with taskset for good. Without cpuset support "cg:" falls back to taskset.)
+#   slot.sh cpus    <unit> <cpus>       live re-pin of a running scope started with "cg:" (prints cpus=<effective>)
 #   slot.sh stop    <unit>
 #   slot.sh stats   <unit...>           -> "<unit> <memory.current bytes> <cpu usage_usec> <active>"
 #   slot.sh sccache-stats <user> <sccache_dir> <port>
@@ -79,6 +82,13 @@ run)
       if [ -n "${RUSTC_WRAPPER:-}" ]; then (cd "$SCCACHE_DIR" && "$RUSTC_WRAPPER" --start-server >/dev/null 2>&1) || echo "sccache server did not start"; fi
       if [ $# -gt 0 ]; then exec "$@"; fi
       exec ./run.sh' slot-run "$@" ;;
+cpus)
+  UNIT=$1 LIST=$2; c=/sys/fs/cgroup/system.slice/$UNIT.scope
+  [ -d "$c" ] || { echo "no scope $UNIT"; exit 4; }
+  if systemctl set-property --runtime "$UNIT.scope" "AllowedCPUs=$LIST" >/dev/null 2>&1; then :
+  elif [ -w "$c/cpuset.cpus" ] && echo "$LIST" > "$c/cpuset.cpus" 2>/dev/null; then :
+  else echo "cannot change cpuset of $UNIT"; exit 5; fi
+  echo "cpus=$(cat "$c/cpuset.cpus.effective" 2>/dev/null)" ;;
 stop)
   systemctl stop "$1.scope" >/dev/null 2>&1; systemctl reset-failed "$1.scope" >/dev/null 2>&1; echo stopped ;;
 stats)
@@ -90,5 +100,5 @@ stats)
   echo "vm $(nproc) $(awk '/MemTotal/{print $2}' /proc/meminfo) $(awk '/MemAvailable/{print $2}' /proc/meminfo) $(awk '{print $1}' /proc/loadavg)" ;;
 sccache-stats)
   U=$1 SD=$2 PORT=$3; cd "$SD" 2>/dev/null && runuser -u "$U" -- env SCCACHE_SERVER_PORT="$PORT" /usr/local/bin/sccache --show-stats --stats-format json 2>/dev/null ;;
-*) echo "usage: slot.sh prepare|health|config|run|stop|stats|sccache-stats"; exit 64 ;;
+*) echo "usage: slot.sh prepare|health|config|run|cpus|stop|stats|sccache-stats"; exit 64 ;;
 esac

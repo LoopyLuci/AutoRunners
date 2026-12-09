@@ -14,6 +14,8 @@ pub struct Config {
     pub interfaces: Interfaces,
     #[serde(default, skip_serializing_if = "Fabric::is_default")]
     pub fabric: Fabric,
+    #[serde(default)]
+    pub allocation: Allocation,
     #[serde(default, rename = "repo")]
     pub repos: Vec<Repo>,
     #[serde(default, rename = "pool")]
@@ -54,6 +56,39 @@ pub struct Budget {
 }
 fn d_wbase() -> u32 {
     12
+}
+
+/// How CPU threads are handed to runner slots.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AllocMode {
+    /// Every slot keeps its own fixed CPUs (`threads_per_runner`) for ever.
+    Static,
+    /// `threads_per_runner` is a guaranteed minimum; CPUs of idle slots are lent to busy ones (see `alloc`).
+    #[default]
+    Dynamic,
+}
+
+/// `[allocation]`: dynamic thread allocation between slots (docs/THREADS.md).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Allocation {
+    pub mode: AllocMode,
+    /// Seconds between periodic rebalances (job start/finish also rebalances at once).
+    pub tick_secs: u64,
+}
+impl Default for Allocation {
+    fn default() -> Self {
+        Self {
+            mode: AllocMode::Dynamic,
+            tick_secs: 5,
+        }
+    }
+}
+impl Allocation {
+    pub fn is_dynamic(&self) -> bool {
+        self.mode == AllocMode::Dynamic
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -219,7 +254,15 @@ pub struct Pool {
     pub enabled: bool,
     pub mode: Mode,
     pub count: u32,
+    /// Guaranteed minimum threads of every slot in this pool. With `[allocation] mode = "static"` it is also the
+    /// fixed size; with "dynamic" a busy slot may hold more (up to `max_threads_per_runner`).
     pub threads_per_runner: u32,
+    /// Dynamic allocation: higher priority gets a larger share of the threads lent by idle slots (default 0).
+    #[serde(default)]
+    pub priority: i32,
+    /// Dynamic allocation: most threads one busy slot may hold. Omitted: only the CPU pools limit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_threads_per_runner: Option<u32>,
     pub memory_mb_per_runner: u64,
     /// Extra labels on top of the defaults (self-hosted, OS, X64).
     #[serde(default)]
@@ -322,10 +365,13 @@ impl Config {
         if self.budget.max_threads == 0 {
             e.push("budget.max_threads must be > 0".into());
         }
+        if self.allocation.tick_secs == 0 || self.allocation.tick_secs > 3600 {
+            e.push("allocation.tick_secs must be 1..=3600".into());
+        }
         let t = self.total_threads();
         if t > self.budget.max_threads {
             e.push(format!(
-                "pools use {t} threads, over the budget of {}",
+                "pools guarantee {t} threads (sum of minimums), over the budget of {}",
                 self.budget.max_threads
             ));
         }
@@ -421,6 +467,14 @@ impl Config {
             }
             if p.enabled && p.count > 0 && p.threads_per_runner == 0 {
                 e.push(format!("pool '{}': threads_per_runner must be > 0", p.id));
+            }
+            if let Some(mx) = p.max_threads_per_runner {
+                if mx < p.threads_per_runner {
+                    e.push(format!(
+                        "pool '{}': max_threads_per_runner {mx} is below threads_per_runner {}",
+                        p.id, p.threads_per_runner
+                    ));
+                }
             }
             if p.enabled && p.count > 0 && p.memory_mb_per_runner < 1024 {
                 e.push(format!(
@@ -553,8 +607,9 @@ pub struct SlotPlan {
     pub memory_mb: u64,
 }
 
-/// Deterministic CPU plan. Windows slots get consecutive host CPUs from windows_cpu_base; WSL slots get
-/// consecutive vCPUs from 0 inside their distro's VM (all distros share one VM, so the counter is global).
+/// Deterministic CPU plan: every slot's guaranteed minimum, its "home" CPUs. Windows slots get consecutive host
+/// CPUs from windows_cpu_base; WSL slots get consecutive vCPUs from 0 inside their distro's VM (all distros share
+/// one VM, so the counter is global). Static mode pins slots here for ever; dynamic mode starts from it.
 pub fn plan(cfg: &Config) -> Vec<SlotPlan> {
     let mut out = Vec::new();
     let mut win = cfg.budget.windows_cpu_base;

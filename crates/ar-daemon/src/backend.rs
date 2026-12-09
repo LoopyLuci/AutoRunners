@@ -68,6 +68,12 @@ pub struct SlotCtx {
     pub host: String,
     pub runner_version: String,
     pub min_free_gb: u64,
+    /// `[allocation] mode = "dynamic"`: WSL slots are pinned through their cgroup's cpuset (re-writable while a
+    /// job runs) instead of a fixed `taskset`. A change restarts the slot after its current job.
+    pub dynamic: bool,
+    /// Set on the copy used to start a listener: the CPUs a job on this slot may get right now. The job
+    /// environment (`CARGO_BUILD_JOBS`, ...) is sized from it; the pin itself stays `plan.cpus`.
+    pub env_cpus: Option<Vec<u32>>,
 }
 
 impl SlotCtx {
@@ -150,7 +156,8 @@ impl SlotCtx {
 
     /// The environment every job in this slot sees. The thread split lives here.
     pub fn env(&self) -> BTreeMap<String, String> {
-        let n = self.threads().to_string();
+        let cpus = self.env_cpus.as_ref().unwrap_or(&self.plan.cpus);
+        let n = cpus.len().to_string();
         let mut e = BTreeMap::new();
         for k in [
             "CARGO_BUILD_JOBS",
@@ -163,7 +170,7 @@ impl SlotCtx {
         e.insert("MAKEFLAGS".into(), format!("-j{n}"));
         e.insert("CARGO_INCREMENTAL".into(), "0".into());
         e.insert("AUTORUNNERS_SLOT".into(), self.plan.name.clone());
-        e.insert("AUTORUNNERS_CPUS".into(), cpu_list(&self.plan.cpus));
+        e.insert("AUTORUNNERS_CPUS".into(), cpu_list(cpus));
         let d = self.dir();
         match self.pool.platform {
             Platform::Windows => {
@@ -975,6 +982,34 @@ pub struct Running {
     pub job: Option<std::sync::Arc<crate::win::Job>>,
 }
 
+/// The CPU argument of `slot.sh run`: a plain list pins with `taskset` for good; `cg:<list>` pins through the
+/// scope's cpuset, which `slot.sh cpus` can change while the job runs.
+pub fn wsl_pin(ctx: &SlotCtx) -> String {
+    let l = cpu_list(&ctx.plan.cpus);
+    if ctx.dynamic {
+        format!("cg:{l}")
+    } else {
+        l
+    }
+}
+
+/// Change the CPUs of a running WSL slot's cgroup scope. Err when the scope cannot be re-pinned.
+pub async fn wsl_set_cpus(ctx: &SlotCtx, cpus: &[u32]) -> Result<()> {
+    let list = cpu_list(cpus);
+    let (rc, out) = wsl(
+        ctx.distro(),
+        "root",
+        &["/opt/autorunners/slot.sh", "cpus", &ctx.unit(), &list],
+        None,
+        30,
+    )
+    .await?;
+    if rc != 0 {
+        bail!("{}", out.trim());
+    }
+    Ok(())
+}
+
 pub async fn spawn(ctx: &SlotCtx) -> Result<Running> {
     match ctx.pool.platform {
         Platform::Wsl => {
@@ -991,7 +1026,7 @@ pub async fn spawn(ctx: &SlotCtx) -> Result<Running> {
                 &ctx.unit(),
                 ctx.user(),
                 &ctx.dir(),
-                &cpu_list(&ctx.plan.cpus),
+                &wsl_pin(ctx),
                 &ctx.plan.memory_mb.to_string(),
                 &swap,
             ])
@@ -1282,6 +1317,8 @@ pub(crate) mod devplat_tests {
             host: "h".into(),
             runner_version: "1".into(),
             min_free_gb: 1,
+            dynamic: false,
+            env_cpus: None,
         }
     }
 
