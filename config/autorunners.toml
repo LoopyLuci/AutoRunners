@@ -39,6 +39,15 @@ acp_comm = true
 mode = "dynamic"
 tick_secs = 5
 
+# Another host's autorunnersd (docs/MULTI-HOST.md): reached over an ssh tunnel to its loopback API, no firewall rule.
+[[remote]]
+name = "vega-box"
+url = "http://127.0.0.1:47801"
+ssh = "abp-server"
+remote_bind = "127.0.0.1:47800"
+token_file = '%LOCALAPPDATA%\AutoRunners\remote-vega-box.token'
+enabled = true
+
 [[repo]]
 slug = "LoopyLuci/TransferDaemon"
 enabled = true
