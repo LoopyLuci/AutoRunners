@@ -33,7 +33,35 @@ fn confirm() -> Value {
     json!({"type": "boolean", "description": "Must be true: this action is destructive."})
 }
 
+/// Operations that never take a `host`: they are about the fleet itself, or carry their own host parameters.
+const NO_HOST_PARAM: [&str; 4] = ["fleet", "remote_add", "remote_remove", "pool_move"];
+/// Operations that always run on this host and are never forwarded (rotating a remote's token from here would lock
+/// this daemon out of it).
+pub const NEVER_FORWARDED: [&str; 1] = ["token_rotate"];
+
+fn host_param() -> Value {
+    json!({"type": "string", "description": "Which host runs this: a [[remote]] name, or omit for this host. status, jobs and events also accept \"all\" (every reachable host, results tagged with `host`)."})
+}
+
+/// Every operation takes an optional `host`: the dispatcher forwards it to that remote's daemon (docs/MULTI-HOST.md).
 pub fn ops() -> Vec<OpSpec> {
+    let mut v = base_ops();
+    for o in &mut v {
+        if NO_HOST_PARAM.contains(&o.name) {
+            continue;
+        }
+        if let Some(props) = o
+            .params
+            .get_mut("properties")
+            .and_then(|p| p.as_object_mut())
+        {
+            props.insert("host".into(), host_param());
+        }
+    }
+    v
+}
+
+fn base_ops() -> Vec<OpSpec> {
     let none = || obj(json!({}), &[]);
     vec![
         OpSpec { name: "status", title: "Status", summary: "Every runner slot's state, health, current job, plus telemetry.", destructive: false, read_only: true, method: "GET", path: "/api/v1/status", params: none() },
@@ -67,6 +95,10 @@ pub fn ops() -> Vec<OpSpec> {
         OpSpec { name: "allocation_set", title: "Change thread allocation", summary: "Switch between dynamic allocation (idle slots lend their threads to busy ones, minimums guaranteed) and static (every slot keeps its own CPUs); set the rebalance interval. Idle slots restart to switch.", destructive: false, read_only: false, method: "PATCH", path: "/api/v1/allocation", params: obj(json!({"mode": {"type": "string", "enum": ["dynamic", "static"]}, "tick_secs": {"type": "integer", "minimum": 1, "maximum": 3600}}), &[]) },
         OpSpec { name: "fabric", title: "ComputeFabric", summary: "Whether AutoRunners is registered with the local ComputeFabric node as the `autorunners` service, and that service's state.", destructive: false, read_only: true, method: "GET", path: "/api/v1/fabric", params: none() },
         OpSpec { name: "fabric_set", title: "Change ComputeFabric", summary: "Turn the optional ComputeFabric registration on or off and set the node's url, the token file, the node to pin to and the program to register.", destructive: false, read_only: false, method: "PATCH", path: "/api/v1/fabric", params: obj(json!({"enabled": {"type": "boolean"}, "url": {"type": "string"}, "token_file": {"type": "string"}, "node": {"type": "string"}, "program": {"type": "string"}}), &[]) },
+        OpSpec { name: "fleet", title: "Fleet", summary: "Every host AutoRunners knows (this one and each [[remote]]): reachable or not, supervisor state, slots busy/idle, threads and memory against each host's budget, pools.", destructive: false, read_only: true, method: "GET", path: "/api/v1/fleet", params: none() },
+        OpSpec { name: "remote_add", title: "Add remote host", summary: "Add another host's autorunnersd to this fleet (reached over an ssh tunnel by default). The remote's own config and token stay on that host.", destructive: false, read_only: false, method: "POST", path: "/api/v1/remotes", params: obj(json!({"name": {"type": "string"}, "url": {"type": "string", "description": "Local end, such as http://127.0.0.1:47801"}, "ssh": {"type": "string", "description": "ssh host alias; the daemon keeps the tunnel up"}, "remote_bind": {"type": "string", "default": "127.0.0.1:47800"}, "token_file": {"type": "string"}, "enabled": {"type": "boolean", "default": true}}), &["name", "url", "token_file"]) },
+        OpSpec { name: "remote_remove", title: "Remove remote host", summary: "Forget a remote host (its runners keep running there; only this daemon stops watching it).", destructive: true, read_only: false, method: "DELETE", path: "/api/v1/remotes", params: obj(json!({"name": {"type": "string"}, "confirm": confirm()}), &["name", "confirm"]) },
+        OpSpec { name: "pool_move", title: "Move pool to another host", summary: "Move a pool from one host to another: checked on the target first, then unregistered from the source and registered on the target (rolled back if the target refuses). Refuses while the pool has a running job unless wait_secs lets it drain. overrides replaces per-host settings such as root, distro, user or memory.", destructive: true, read_only: false, method: "POST", path: "/api/v1/pool-move", params: obj(json!({"pool": {"type": "string"}, "to": {"type": "string", "description": "Target host: a [[remote]] name, or this host's name"}, "host": {"type": "string", "description": "Source host (omit for this host)"}, "overrides": {"type": "object", "description": "Pool fields to replace on the target (root, distro, user, memory_mb_per_runner, threads_per_runner, count, sccache_port, env, ...)"}, "wait_secs": {"type": "integer", "default": 0, "description": "Wait this long for running jobs to finish (the pool is paused with drain meanwhile)"}, "provision": {"type": "boolean", "default": false, "description": "Install the pool's toolchains on the target before enabling it"}, "dry_run": {"type": "boolean", "default": false}, "confirm": confirm()}), &["pool", "to", "confirm"]) },
         OpSpec { name: "token_rotate", title: "Rotate API token", summary: "Issue a new API token; every client must re-read it.", destructive: true, read_only: false, method: "POST", path: "/api/v1/token/rotate", params: obj(json!({"confirm": confirm()}), &["confirm"]) },
         OpSpec { name: "updates_check", title: "Check for updates", summary: "Compare the installed actions/runner and sccache with the latest releases.", destructive: false, read_only: true, method: "GET", path: "/api/v1/updates", params: none() },
         OpSpec { name: "update_runner", title: "Update runner version", summary: "Switch every slot to another actions/runner version (slots drain, then reinstall).", destructive: false, read_only: false, method: "POST", path: "/api/v1/updates/runner", params: obj(json!({"version": {"type": "string"}}), &["version"]) },

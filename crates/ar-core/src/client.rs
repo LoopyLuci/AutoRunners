@@ -41,6 +41,20 @@ pub fn endpoint_path() -> PathBuf {
     data_dir().join("daemon.json")
 }
 
+/// Why an operation call failed: the service could not be reached, or it answered with an error.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OpError {
+    Unreachable(String),
+    Refused(String),
+}
+impl std::fmt::Display for OpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpError::Unreachable(m) | OpError::Refused(m) => f.write_str(m),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     pub base: String,
@@ -55,6 +69,18 @@ impl Client {
             token: token.to_string(),
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(600))
+                .build()
+                .unwrap(),
+        }
+    }
+    /// Like [`Client::new`] with a request timeout (the default is ten minutes, far too long for a status poll).
+    pub fn with_timeout(base: &str, token: &str, secs: u64) -> Self {
+        Self {
+            base: base.trim_end_matches('/').to_string(),
+            token: token.to_string(),
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(secs))
+                .connect_timeout(std::time::Duration::from_secs(secs.min(5)))
                 .build()
                 .unwrap(),
         }
@@ -78,6 +104,12 @@ impl Client {
         &self.token
     }
     pub async fn op(&self, op: &str, params: Value) -> Result<Value> {
+        self.op_checked(op, params)
+            .await
+            .map_err(|e| anyhow!(e.to_string()))
+    }
+    /// [`Client::op`] that tells "could not reach the service" from "the service refused".
+    pub async fn op_checked(&self, op: &str, params: Value) -> std::result::Result<Value, OpError> {
         let r = self
             .http
             .post(format!("{}/api/v1/ops", self.base))
@@ -85,7 +117,13 @@ impl Client {
             .json(&json!({"op": op, "params": params}))
             .send()
             .await
-            .with_context(|| format!("AutoRunners service not reachable at {}", self.base))?;
+            .map_err(|e| {
+                OpError::Unreachable(format!(
+                    "AutoRunners service not reachable at {}: {}",
+                    self.base,
+                    e.without_url()
+                ))
+            })?;
         let st = r.status();
         let v: Value = r
             .json()
@@ -94,10 +132,9 @@ impl Client {
         if v["ok"].as_bool() == Some(true) {
             Ok(v["result"].clone())
         } else {
-            Err(anyhow!(v["error"]
-                .as_str()
-                .unwrap_or("request failed")
-                .to_string()))
+            Err(OpError::Refused(
+                v["error"].as_str().unwrap_or("request failed").to_string(),
+            ))
         }
     }
     pub async fn get(&self, path: &str) -> Result<Value> {

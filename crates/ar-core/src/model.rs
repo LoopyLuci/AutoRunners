@@ -178,6 +178,28 @@ pub struct Status {
     pub last_power_event: Option<Event>,
     #[serde(default)]
     pub fabric: FabricStatus,
+    /// The other hosts this daemon watches (`[[remote]]`); empty on a single-host install.
+    #[serde(default)]
+    pub remotes: Vec<RemoteBrief>,
+}
+
+/// One remote host as the last poll saw it. An unreachable remote keeps its last-known numbers (`stale`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct RemoteBrief {
+    pub name: String,
+    pub enabled: bool,
+    pub reachable: bool,
+    /// How the daemon is reached: `ssh` (tunnel kept by this daemon), `external` (something else listens on the local
+    /// port), `down: ...`, or `direct` (no ssh set).
+    pub link: String,
+    pub last_ok: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+    pub supervisor: String,
+    pub slots_total: u32,
+    pub slots_busy: u32,
+    pub slots_idle: u32,
+    pub threads_allocated: u32,
+    pub thread_budget: u32,
 }
 
 /// Where the optional ComputeFabric registration stands.

@@ -18,6 +18,125 @@ fn arr_of(v: &Value) -> Vec<Value> {
 }
 
 impl GuiApp {
+    /// Every host in the fleet: this one and each `[[remote]]`, with its pools and a way to move a pool.
+    pub fn fleet_page(&mut self, ui: &mut egui::Ui) {
+        let Some(fleet) = self.fleet.clone() else {
+            ui.label(egui::RichText::new("Loading…").color(MUTED));
+            return;
+        };
+        let hosts: Vec<Value> = fleet["hosts"].as_array().cloned().unwrap_or_default();
+        let names: Vec<String> = hosts.iter().map(|h| api::txt(&h["host"])).collect();
+        if hosts.len() < 2 {
+            ui.label(
+                egui::RichText::new(
+                    "This is the only host. Add another machine's AutoRunners as a [[remote]] (see docs/MULTI-HOST.md) to run jobs there.",
+                )
+                .color(MUTED),
+            );
+        }
+        for h in &hosts {
+            let name = api::txt(&h["host"]);
+            let local = h["local"].as_bool() == Some(true);
+            let reachable = h["reachable"].as_bool() == Some(true);
+            let enabled = h["enabled"].as_bool() != Some(false);
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(&name).strong().size(17.0));
+                    badge(ui, if local { "this host" } else { "remote" }, ACCENT);
+                    if !enabled {
+                        badge(ui, "disabled", MUTED);
+                    } else if reachable {
+                        badge(ui, &api::txt(&h["supervisor"]), GREEN);
+                    } else {
+                        badge(ui, "unreachable", RED);
+                    }
+                    if h["stale"].as_bool() == Some(true) {
+                        ui.label(egui::RichText::new("(last known numbers)").small().color(AMBER));
+                    }
+                    let link = api::txt(&h["link"]);
+                    if !link.is_empty() {
+                        ui.label(egui::RichText::new(format!("link: {link}")).small().color(MUTED));
+                    }
+                });
+                if let Some(e) = h["error"].as_str() {
+                    if !reachable && enabled {
+                        ui.label(egui::RichText::new(e).small().color(RED));
+                    }
+                }
+                if h["slots_total"].is_null() {
+                    return;
+                }
+                ui.label(format!(
+                    "slots {} busy / {} idle / {} total   threads {}/{}   runner RAM {} of {}   host CPU {:.0}%   RAM {} of {}",
+                    h["slots_busy"], h["slots_idle"], h["slots_total"],
+                    h["threads_allocated"], h["thread_budget"],
+                    api::fmt_mb(api::num(&h["memory_runner_mb"])), api::fmt_mb(api::num(&h["memory_budget_mb"])),
+                    api::num(&h["host_cpu_percent"]),
+                    api::fmt_mb(api::num(&h["host_mem_used_mb"])), api::fmt_mb(api::num(&h["host_mem_total_mb"])),
+                ));
+                let pools: Vec<Value> = h["pools"].as_array().cloned().unwrap_or_default();
+                for p in pools {
+                    let id = api::txt(&p["id"]);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(&id).strong());
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} · {} · {} busy / {} idle of {}",
+                                api::txt(&p["repo"]),
+                                api::txt(&p["platform"]),
+                                p["busy"],
+                                p["idle"],
+                                p["slots"]
+                            ))
+                            .color(MUTED),
+                        );
+                        if !reachable || !enabled {
+                            return;
+                        }
+                        let key = format!("{name}/{id}");
+                        let choices: Vec<&String> = names.iter().filter(|n| **n != name).collect();
+                        if choices.is_empty() {
+                            return;
+                        }
+                        let cur = self
+                            .move_to
+                            .get(&key)
+                            .cloned()
+                            .filter(|c| choices.contains(&c))
+                            .unwrap_or_else(|| choices[0].clone());
+                        egui::ComboBox::from_id_salt(format!("mv-{key}"))
+                            .selected_text(cur.clone())
+                            .show_ui(ui, |ui| {
+                                for c in &choices {
+                                    ui.selectable_value(
+                                        self.move_to.entry(key.clone()).or_insert_with(|| cur.clone()),
+                                        (*c).clone(),
+                                        c.as_str(),
+                                    );
+                                }
+                            });
+                        let to = self.move_to.get(&key).cloned().unwrap_or(cur);
+                        if ui.button("Move").clicked() {
+                            self.gated(ConfirmReq {
+                                title: format!("Move pool {id} to {to}?"),
+                                body: format!(
+                                    "Unregisters {id} from {name} and registers it on {to}. Refused while a job is running. The pool keeps its settings; root, distro and memory may need changing for the new host (use the CLI: autorunners pool-move --overrides)."
+                                ),
+                                action: ConfirmAction::MovePool {
+                                    pool: id.clone(),
+                                    from: name.clone(),
+                                    to,
+                                },
+                            });
+                        }
+                    });
+                }
+            });
+        }
+    }
+}
+
+impl GuiApp {
     pub fn pools_page(&mut self, ui: &mut egui::Ui) {
         let pools: Vec<Value> = self.config.as_ref().map(pools_of).unwrap_or_default();
         if self.config.is_none() {

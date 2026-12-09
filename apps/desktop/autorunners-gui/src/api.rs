@@ -91,6 +91,7 @@ pub struct SecondaryData {
     pub jobs: Option<Value>,
     pub events: Option<Value>,
     pub interfaces: Option<Value>,
+    pub fleet: Option<Value>,
     pub runners: Vec<Value>,
 }
 
@@ -144,6 +145,7 @@ pub fn fetch_secondary(
             }
             d.events = c.op("events", p).await.ok();
             d.interfaces = c.op("interfaces", serde_json::json!({})).await.ok();
+            d.fleet = c.op("fleet", serde_json::json!({})).await.ok();
             let mut repos: Vec<String> = Vec::new();
             if let Some(pools) = d
                 .config

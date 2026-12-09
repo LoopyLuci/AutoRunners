@@ -1,0 +1,136 @@
+# Frozen copy of the shipped config from before the Transferd pools: unit tests that assert on pool counts, priorities and ports read this, so editing the live config never breaks them.
+# AutoRunners configuration. Edited by the AutoRunners app; hand edits are validated on load.
+# Thread split rationale and measurements: docs/THREADS.md
+
+[host]
+name = "shivati"
+runner_version = "2.338.2"
+gh = "gh"
+
+[budget]
+max_threads = 16
+max_memory_mb = 24576
+windows_cpu_base = 12
+wsl_vm_processors = 12
+wsl_vm_memory_mb = 8192
+
+# Dynamic thread allocation (docs/THREADS.md). threads_per_runner of every pool is the GUARANTEED MINIMUM of
+# each slot; a slot that is running a job also borrows the threads of idle slots on the same platform (and
+# the spare part of max_threads), shared by pool `priority` (higher = bigger share) up to the pool's
+# `max_threads_per_runner`. "static" pins every slot to its own CPUs for good (the old behaviour).
+[allocation]
+mode = "dynamic"
+tick_secs = 5
+
+[recovery]
+auto_rerun = true
+max_run_attempts = 3
+poll_secs = 60
+quarantine_after = 2
+lookback_hours = 12
+
+[health]
+min_free_disk_gb = 15
+full_check_every_mins = 120
+
+[interfaces]
+bind = "127.0.0.1:47800"
+rest = true
+mcp_http = true
+a2a = true
+acp_comm = true
+
+[[repo]]
+slug = "LoopyLuci/TransferDaemon"
+enabled = true
+forge = "github"
+
+[[repo]]
+slug = "LoopyLuci/WearableAI"
+enabled = true
+forge = "github"
+
+[[repo]]
+slug = "LoopyLuci/SmartMoneyNinja"
+enabled = true
+forge = "github"
+
+[[pool]]
+id = "td-linux"
+repo = "LoopyLuci/TransferDaemon"
+platform = "wsl"
+enabled = true
+mode = "live"
+count = 2
+threads_per_runner = 3
+priority = 2
+max_threads_per_runner = 6
+memory_mb_per_runner = 2560
+labels = ["wsl"]
+root = "/home/gh-runner/ar/td-linux"
+distro = "td-ci"
+user = "gh-runner"
+sccache = true
+sccache_cache_gb = 20
+sccache_port = 4230
+
+[pool.env]
+
+[[pool]]
+id = "td-win"
+repo = "LoopyLuci/TransferDaemon"
+platform = "windows"
+enabled = true
+mode = "live"
+count = 1
+threads_per_runner = 3
+priority = 2
+memory_mb_per_runner = 8192
+labels = ["msvc"]
+root = 'C:\ar\td-win'
+sccache = true
+sccache_cache_gb = 20
+sccache_port = 4250
+
+[pool.env]
+
+[[pool]]
+id = "smn-linux"
+repo = "LoopyLuci/SmartMoneyNinja"
+platform = "wsl"
+enabled = true
+mode = "live"
+count = 1
+threads_per_runner = 3
+priority = 1
+max_threads_per_runner = 6
+memory_mb_per_runner = 2560
+labels = ["wsl"]
+root = "/home/gh-runner/ar/smn-linux"
+distro = "td-ci"
+user = "gh-runner"
+sccache = false
+sccache_cache_gb = 20
+sccache_port = 0
+
+[pool.env]
+CODEQL_RAM = "2048"
+CODEQL_THREADS = "4"
+
+[[pool]]
+id = "smn-win"
+repo = "LoopyLuci/SmartMoneyNinja"
+platform = "windows"
+enabled = true
+mode = "live"
+count = 1
+threads_per_runner = 3
+priority = 1
+memory_mb_per_runner = 8192
+labels = ["msvc"]
+root = 'C:\ar\smn-win'
+sccache = false
+sccache_cache_gb = 20
+sccache_port = 0
+
+[pool.env]

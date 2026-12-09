@@ -16,7 +16,7 @@ mod config_tests {
     use crate::config::*;
     use std::collections::BTreeSet;
     fn sample() -> Config {
-        Config::from_toml(include_str!("../../../config/autorunners.toml")).unwrap()
+        Config::from_toml(include_str!("../fixtures/reference.toml")).unwrap()
     }
     #[test]
     fn shipped_config_is_valid_and_within_12_to_16_threads() {
@@ -36,7 +36,7 @@ mod config_tests {
     }
     #[test]
     fn old_configs_without_allocation_keys_still_load_as_dynamic_with_priority_zero() {
-        let old = include_str!("../../../config/autorunners.toml")
+        let old = include_str!("../fixtures/reference.toml")
             .lines()
             .filter(|l| {
                 !l.starts_with("priority")
@@ -309,5 +309,112 @@ slug=\"a/b\"
         let c = sample();
         let (l, _) = c.pools[0].labels_for_name("h", "ar-h-x-1.r2");
         assert!(l.contains(&"ar-h-x-1.r2".to_string()));
+    }
+
+    fn with_remote(f: impl FnOnce(&mut Config)) -> Config {
+        let mut c = sample();
+        c.remotes.push(Remote {
+            name: "vega-box".into(),
+            url: "http://127.0.0.1:47801".into(),
+            ssh: "abp-server".into(),
+            remote_bind: "127.0.0.1:47800".into(),
+            token_file: "t.token".into(),
+            enabled: true,
+        });
+        f(&mut c);
+        c
+    }
+    #[test]
+    fn configs_without_remotes_or_pool_host_are_unchanged() {
+        let c = sample();
+        assert!(c.remotes.is_empty());
+        assert!(c.pools.iter().all(|p| p.host.is_none()));
+        let t = c.to_toml().unwrap();
+        assert!(!t.contains("remote") && !t.contains("host = \""));
+        assert_eq!(Config::from_toml(&t).unwrap(), c);
+    }
+    #[test]
+    fn a_valid_remote_round_trips() {
+        let c = with_remote(|_| {});
+        assert!(c.validate(24).is_empty(), "{:?}", c.validate(24));
+        let back = Config::from_toml(&c.to_toml().unwrap()).unwrap();
+        assert_eq!(back, c);
+        assert!(c.remote("VEGA-BOX").is_some());
+    }
+    #[test]
+    fn remote_problems_are_all_reported() {
+        let bad = |f: fn(&mut Config), want: &str| {
+            let p = with_remote(f).validate(24);
+            assert!(p.iter().any(|x| x.contains(want)), "{want}: {p:?}");
+        };
+        bad(|c| c.remotes[0].name = "Vega Box".into(), "name must be");
+        bad(
+            |c| c.remotes[0].name = c.host.name.clone(),
+            "this host's own name",
+        );
+        bad(
+            |c| c.remotes[0].url = "ftp://x".into(),
+            "url must start with http",
+        );
+        bad(
+            |c| c.remotes[0].token_file.clear(),
+            "token_file is required",
+        );
+        bad(
+            |c| c.remotes[0].ssh = "-oProxyCommand=x".into(),
+            "no leading dash",
+        );
+        bad(|c| c.remotes[0].ssh = "a b".into(), "no spaces");
+        bad(
+            |c| c.remotes[0].url = "http://10.0.0.5:47800".into(),
+            "loopback",
+        );
+        bad(|c| c.remotes[0].remote_bind = "47800".into(), "remote_bind");
+        bad(
+            |c| c.interfaces.bind = "127.0.0.1:47801".into(),
+            "own bind address",
+        );
+        bad(
+            |c| {
+                let mut r = c.remotes[0].clone();
+                r.name = "vega-box".into();
+                c.remotes.push(r);
+            },
+            "duplicate remote",
+        );
+        bad(
+            |c| {
+                let mut r = c.remotes[0].clone();
+                r.name = "other".into();
+                c.remotes.push(r);
+            },
+            "already used by another remote",
+        );
+    }
+    #[test]
+    fn a_remote_without_ssh_may_use_any_http_address() {
+        let c = with_remote(|c| {
+            c.remotes[0].ssh.clear();
+            c.remotes[0].url = "http://100.64.0.9:47800".into();
+        });
+        assert!(c.validate(24).is_empty(), "{:?}", c.validate(24));
+    }
+    #[test]
+    fn a_pool_host_must_be_this_host() {
+        let ok = with_remote(|c| c.pools[0].host = Some(c.host.name.to_uppercase()));
+        assert!(ok.validate(24).is_empty());
+        let bad = with_remote(|c| c.pools[0].host = Some("vega-box".into()));
+        let p = bad.validate(24);
+        assert!(p.iter().any(|x| x.contains("pool_move")), "{p:?}");
+        let bad = with_remote(|c| c.pools[0].host = Some("ghost".into()));
+        assert!(bad.validate(24).iter().any(|x| x.contains("not this host")));
+    }
+    #[test]
+    fn every_op_but_the_fleet_ones_takes_a_host() {
+        for o in crate::ops::ops() {
+            let has = o.params["properties"].get("host").is_some();
+            let fleet_only = ["fleet", "remote_add", "remote_remove"].contains(&o.name);
+            assert_eq!(has, !fleet_only, "{}", o.name);
+        }
     }
 }

@@ -10,6 +10,7 @@ mod fabric;
 mod github;
 mod http;
 mod power;
+mod remotes;
 mod store;
 mod telemetry;
 #[cfg(windows)]
@@ -169,6 +170,7 @@ fn main() -> anyhow::Result<()> {
         tokio::spawn(d.clone().alloc_loop());
         power::start(d.clone());
         tokio::spawn(fabric::run(d.clone()));
+        tokio::spawn(remotes::run(d.clone()));
         let d2 = d.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(20)).await;

@@ -16,6 +16,9 @@ pub struct Config {
     pub fabric: Fabric,
     #[serde(default)]
     pub allocation: Allocation,
+    /// Other hosts whose own autorunnersd this one reaches (docs/MULTI-HOST.md).
+    #[serde(default, rename = "remote", skip_serializing_if = "Vec::is_empty")]
+    pub remotes: Vec<Remote>,
     #[serde(default, rename = "repo")]
     pub repos: Vec<Repo>,
     #[serde(default, rename = "pool")]
@@ -178,6 +181,92 @@ impl Fabric {
     }
 }
 
+/// `[[remote]]`: another host that runs its own autorunnersd. Runners run where the work happens, so this host never
+/// runs a remote host's slots: it only reads that daemon's status, jobs and events and forwards operations to it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Remote {
+    /// The remote's `host.name` (also what `host=` selects in operations and what a pool's `host` names).
+    pub name: String,
+    /// The remote daemon's REST address as seen from here. With `ssh` set it is the local end of the tunnel,
+    /// so it must be a loopback address with a port, such as http://127.0.0.1:47801.
+    pub url: String,
+    /// An ssh host alias (from ~/.ssh/config). When set, this daemon keeps `ssh -N -L <url's host:port>:<remote_bind>`
+    /// running to that host: no firewall rule is needed on either machine because the remote only binds loopback.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ssh: String,
+    /// The remote daemon's `interfaces.bind` as seen on the remote itself (the tunnel's far end).
+    #[serde(default = "d_remote_bind")]
+    pub remote_bind: String,
+    /// A file holding the remote daemon's API token (its `api-token`; read on every call, never logged).
+    pub token_file: String,
+    #[serde(default = "d_true")]
+    pub enabled: bool,
+}
+fn d_remote_bind() -> String {
+    "127.0.0.1:47800".into()
+}
+impl Remote {
+    /// `host:port` of the local end, taken from `url`.
+    pub fn local_addr(&self) -> Option<String> {
+        let rest = self
+            .url
+            .strip_prefix("http://")
+            .or_else(|| self.url.strip_prefix("https://"))?;
+        let hp = rest.split('/').next()?;
+        let (h, p) = hp.rsplit_once(':')?;
+        (!h.is_empty() && p.parse::<u16>().is_ok()).then(|| hp.to_string())
+    }
+    pub fn problems(&self) -> Vec<String> {
+        let mut e = Vec::new();
+        let n = &self.name;
+        if !valid_host_name(n) {
+            e.push(format!(
+                "remote '{n}': name must be lowercase letters, digits, dashes (max 24)"
+            ));
+        }
+        if !(self.url.starts_with("http://") || self.url.starts_with("https://")) {
+            e.push(format!(
+                "remote '{n}': url must start with http:// or https://"
+            ));
+        }
+        if self.token_file.trim().is_empty() {
+            e.push(format!("remote '{n}': token_file is required"));
+        }
+        if !self.ssh.is_empty() {
+            if self.ssh.starts_with('-') || self.ssh.chars().any(|c| c.is_whitespace()) {
+                e.push(format!(
+                    "remote '{n}': ssh must be a host alias (no spaces, no leading dash)"
+                ));
+            }
+            match self.local_addr() {
+                Some(a)
+                    if a.starts_with("127.0.0.1:")
+                        || a.starts_with("localhost:")
+                        || a.starts_with("[::1]:") => {}
+                _ => e.push(format!(
+                    "remote '{n}': with ssh the url must be a loopback address with a port (the tunnel's local end)"
+                )),
+            }
+            if !self.remote_bind.contains(':')
+                || self.remote_bind.chars().any(|c| c.is_whitespace())
+            {
+                e.push(format!("remote '{n}': remote_bind must be host:port"));
+            }
+        }
+        e
+    }
+}
+
+/// Host and remote names: the same shape as a pool id, because they appear in runner names.
+pub fn valid_host_name(n: &str) -> bool {
+    let b = n.as_bytes();
+    !b.is_empty()
+        && b.len() <= 24
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Repo {
     /// GitHub: owner/name. DevPlat: any short id for this forge (used in pool config, logs and the job list).
@@ -248,6 +337,11 @@ pub enum Mode {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Pool {
     pub id: String,
+    /// The host this pool belongs to. Omitted: whichever host's config holds it. When set it must equal `host.name`,
+    /// so a config copied to the wrong machine is refused instead of silently running there. Move a pool with the
+    /// `pool_move` operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     pub repo: String,
     pub platform: Platform,
     #[serde(default = "d_true")]
@@ -355,6 +449,11 @@ impl Config {
     pub fn forge_of(&self, slug: &str) -> ForgeKind {
         self.repo(slug).map(|r| r.forge).unwrap_or_default()
     }
+    pub fn remote(&self, name: &str) -> Option<&Remote> {
+        self.remotes
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case(name))
+    }
     pub fn pool(&self, id: &str) -> Option<&Pool> {
         self.pools.iter().find(|p| p.id == id)
     }
@@ -383,6 +482,34 @@ impl Config {
             ));
         }
         e.extend(self.fabric.problems());
+        let mut rnames = BTreeSet::new();
+        let mut raddrs = BTreeSet::new();
+        for r in &self.remotes {
+            e.extend(r.problems());
+            if r.name.eq_ignore_ascii_case(&self.host.name) {
+                e.push(format!(
+                    "remote '{}' has this host's own name; a remote is another machine",
+                    r.name
+                ));
+            }
+            if !rnames.insert(r.name.to_lowercase()) {
+                e.push(format!("duplicate remote '{}'", r.name));
+            }
+            if let Some(a) = r.local_addr() {
+                if a == self.interfaces.bind {
+                    e.push(format!(
+                        "remote '{}': url {} is this daemon's own bind address",
+                        r.name, r.url
+                    ));
+                }
+                if !raddrs.insert(a) {
+                    e.push(format!(
+                        "remote '{}': url {} is already used by another remote",
+                        r.name, r.url
+                    ));
+                }
+            }
+        }
         let mut ids = BTreeSet::new();
         let mut roots = BTreeSet::new();
         let mut ports: BTreeSet<(String, u32, u32)> = BTreeSet::new();
@@ -452,6 +579,19 @@ impl Config {
                     "pool id '{}' must be lowercase letters, digits, dashes (max 24)",
                     p.id
                 ));
+            }
+            if let Some(h) = &p.host {
+                if !h.eq_ignore_ascii_case(&self.host.name) {
+                    let hint = if self.remotes.iter().any(|r| r.name.eq_ignore_ascii_case(h)) {
+                        " (use the pool_move operation to move a pool to that host)"
+                    } else {
+                        ""
+                    };
+                    e.push(format!(
+                        "pool '{}': host '{h}' is not this host ('{}'){hint}",
+                        p.id, self.host.name
+                    ));
+                }
             }
             if !ids.insert(p.id.clone()) {
                 e.push(format!("duplicate pool id '{}'", p.id));

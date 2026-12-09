@@ -17,6 +17,7 @@ pub const MUTED: egui::Color32 = egui::Color32::from_rgb(147, 163, 184);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
     Dashboard,
+    Fleet,
     Pools,
     Jobs,
     Events,
@@ -27,9 +28,10 @@ pub enum Page {
 }
 
 impl Page {
-    fn all() -> [Page; 8] {
+    fn all() -> [Page; 9] {
         [
             Self::Dashboard,
+            Self::Fleet,
             Self::Pools,
             Self::Jobs,
             Self::Events,
@@ -42,6 +44,7 @@ impl Page {
     fn title(self) -> &'static str {
         match self {
             Self::Dashboard => "Dashboard",
+            Self::Fleet => "Fleet",
             Self::Pools => "Pools",
             Self::Jobs => "Jobs",
             Self::Events => "Events",
@@ -54,6 +57,7 @@ impl Page {
     fn id(self) -> &'static str {
         match self {
             Self::Dashboard => "dashboard",
+            Self::Fleet => "fleet",
             Self::Pools => "pools",
             Self::Jobs => "jobs",
             Self::Events => "events",
@@ -72,6 +76,7 @@ impl Page {
     fn key(self) -> egui::Key {
         match self {
             Self::Dashboard => egui::Key::Home,
+            Self::Fleet => egui::Key::F10,
             Self::Pools => egui::Key::F2,
             Self::Jobs => egui::Key::F3,
             Self::Events => egui::Key::F4,
@@ -95,7 +100,15 @@ pub enum ConfirmAction {
     TokenRotate,
     PowerSuspend,
     PowerResume,
-    PoolMode { pool: String, mode: String },
+    PoolMode {
+        pool: String,
+        mode: String,
+    },
+    MovePool {
+        pool: String,
+        from: String,
+        to: String,
+    },
 }
 
 #[derive(Clone)]
@@ -116,6 +129,9 @@ pub struct GuiApp {
     jobs: Option<Value>,
     events: Option<Value>,
     interfaces: Option<Value>,
+    fleet: Option<Value>,
+    /// Fleet page: the target host chosen per pool id.
+    move_to: BTreeMap<String, String>,
     runners: Vec<Value>,
     token_ok: bool,
     reachable: bool,
@@ -197,6 +213,8 @@ impl GuiApp {
             jobs: None,
             events: None,
             interfaces: None,
+            fleet: None,
+            move_to: BTreeMap::new(),
             runners: Vec::new(),
             token_ok,
             reachable: false,
@@ -328,6 +346,14 @@ impl GuiApp {
                 let label = format!("Set {pool} mode={mode}");
                 self.run_op(&label, "pool_set", json!({"pool": pool, "mode": mode}));
             }
+            ConfirmAction::MovePool { pool, from, to } => {
+                let label = format!("Pool {pool}: move {from} to {to}");
+                self.run_op(
+                    &label,
+                    "pool_move",
+                    json!({"pool": pool, "host": from, "to": to, "confirm": true}),
+                );
+            }
         }
     }
 
@@ -361,6 +387,7 @@ impl GuiApp {
                     self.jobs = d.jobs;
                     self.events = d.events;
                     self.interfaces = d.interfaces;
+                    self.fleet = d.fleet;
                     self.runners = d.runners;
                 }
                 FetchMsg::OpDone { label, result } => {
@@ -440,7 +467,7 @@ impl GuiApp {
         rc(ui);
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             ui.label(
-                egui::RichText::new("F2 Pools · F3 Jobs · F4 Events · F6 Ops · F7 Interfaces · F8 Settings · F9 Config · F5 Refresh")
+                egui::RichText::new("F10 Fleet · F2 Pools · F3 Jobs · F4 Events · F6 Ops · F7 Interfaces · F8 Settings · F9 Config · F5 Refresh")
                     .small()
                     .color(MUTED),
             );
@@ -924,6 +951,7 @@ impl eframe::App for GuiApp {
                 .show(ui, |ui| {
                     match self.page {
                         Page::Dashboard => self.dashboard_page(ui),
+                        Page::Fleet => self.fleet_page(ui),
                         Page::Pools => self.pools_page(ui),
                         Page::Jobs => self.jobs_page(ui),
                         Page::Events => self.events_page(ui),

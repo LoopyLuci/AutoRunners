@@ -1,6 +1,6 @@
 //! The one dispatcher behind every interface. REST, /api/v1/ops, the CLI, MCP, A2A and both ACPs call `execute`.
 use crate::daemon::{Desired, D};
-use ar_core::config::{AllocMode, Config, Mode, Pool, Repo};
+use ar_core::config::{AllocMode, Config, Mode, Pool, Remote, Repo};
 use serde_json::{json, Value};
 
 pub type R = Result<Value, String>;
@@ -52,6 +52,11 @@ fn apply(d: &D, new: Config, what: &str) -> R {
 
 pub async fn execute(d: &D, op: &str, p: Value) -> R {
     ar_core::ops::check_confirm(op, &p)?;
+    // `host` names another machine: the operation runs there (docs/MULTI-HOST.md). Nothing below sees `host`.
+    let p = match crate::remotes::route(d, op, p).await {
+        crate::remotes::Routed::Done(r) => return r,
+        crate::remotes::Routed::Local(p) => p,
+    };
     let pool = s(&p, "pool").map(String::from);
     match op {
         "status" => Ok(serde_json::to_value(d.status()).unwrap()),
@@ -264,6 +269,7 @@ pub async fn execute(d: &D, op: &str, p: Value) -> R {
             let repo = c.pool(&id).ok_or(format!("no pool '{id}'"))?.repo.clone();
             c.pools.retain(|x| x.id != id);
             let r = apply(d, c, &format!("pool {id} removed"))?;
+            forget_paused(d, &id);
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             let gone = unregister(d, &repo, &[], Some(&format!("-{id}-"))).await;
             Ok(json!({"applied": r, "unregistered": gone}))
@@ -545,6 +551,39 @@ pub async fn execute(d: &D, op: &str, p: Value) -> R {
             d.ev("lifecycle", "info", None, format!("provisioned pool {id}"));
             Ok(json!({"pool": id, "log": out}))
         }
+        "fleet" => Ok(crate::remotes::fleet(d)),
+        "remote_add" => {
+            let r: Remote = serde_json::from_value(json!({
+                "name": s(&p, "name").ok_or("name is required")?,
+                "url": s(&p, "url").ok_or("url is required")?,
+                "ssh": s(&p, "ssh").unwrap_or(""),
+                "remote_bind": s(&p, "remote_bind").unwrap_or("127.0.0.1:47800"),
+                "token_file": s(&p, "token_file").ok_or("token_file is required")?,
+                "enabled": b(&p, "enabled").unwrap_or(true),
+            }))
+            .map_err(|x| format!("bad remote: {x}"))?;
+            let mut c = d.cfg.read().clone();
+            if c.remote(&r.name).is_some() {
+                return Err(format!("remote '{}' exists", r.name));
+            }
+            let name = r.name.clone();
+            c.remotes.push(r);
+            let out = apply(d, c, &format!("remote {name} added"))?;
+            d.remotes.wake.notify_one();
+            Ok(out)
+        }
+        "remote_remove" => {
+            let name = s(&p, "name").ok_or("name is required")?.to_string();
+            let mut c = d.cfg.read().clone();
+            if c.remote(&name).is_none() {
+                return Err(format!("no remote '{name}'"));
+            }
+            c.remotes.retain(|r| !r.name.eq_ignore_ascii_case(&name));
+            let out = apply(d, c, &format!("remote {name} removed"))?;
+            d.remotes.wake.notify_one();
+            Ok(out)
+        }
+        "pool_move" => crate::remotes::pool_move(d, &p).await,
         "autostart" => crate::autostart::run(d, b(&p, "install").unwrap_or(false))
             .await
             .map_err(e),
@@ -689,6 +728,15 @@ pub fn paused_pools(d: &crate::daemon::Daemon) -> (bool, std::collections::BTree
         .filter(|l| !l.is_empty())
         .collect();
     (all, pools)
+}
+/// A removed pool must not stay in the paused list: a pool re-added under the same id (a move back) would
+/// start paused after the next restart.
+fn forget_paused(d: &crate::daemon::Daemon, id: &str) {
+    let (_, mut pools) = paused_pools(d);
+    if pools.remove(id) {
+        let body: Vec<String> = pools.into_iter().collect();
+        let _ = std::fs::write(d.data.join("paused-pools"), body.join("\n"));
+    }
 }
 fn remember_paused(d: &crate::daemon::Daemon, pool: Option<&str>, paused: bool) {
     let (all, mut pools) = paused_pools(d);

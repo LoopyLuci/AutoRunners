@@ -83,6 +83,8 @@ pub struct Daemon {
     pub tele_tx: tokio::sync::broadcast::Sender<Telemetry>,
     pub sccache: RwLock<BTreeMap<String, SccacheStats>>,
     pub fabric: crate::fabric::Fabric,
+    /// Other hosts' daemons (`[[remote]]`): last polled state, shared with the poll loop.
+    pub remotes: crate::remotes::Remotes,
     /// Wakes the allocation loop: a slot started or finished a job, or the allocation settings changed.
     pub rebalance_now: Notify,
     alloc_lock: tokio::sync::Mutex<()>,
@@ -170,6 +172,7 @@ impl Daemon {
             tele_tx: ttx,
             sccache: RwLock::new(sccache_seed),
             fabric: Default::default(),
+            remotes: Default::default(),
             rebalance_now: Notify::new(),
             alloc_lock: tokio::sync::Mutex::new(()),
         })
@@ -1474,6 +1477,7 @@ impl Daemon {
                 .collect(),
             last_power_event: self.events.last_of("power"),
             fabric: self.fabric.snapshot(&cfg.fabric),
+            remotes: self.remotes.briefs(&cfg),
         }
     }
 
@@ -1518,7 +1522,8 @@ mod alloc_live_tests {
 
     #[tokio::test]
     async fn busy_slots_borrow_idle_cpus_live_and_hand_them_back() {
-        let mut cfg = Config::from_toml(include_str!("../../../config/autorunners.toml")).unwrap();
+        let mut cfg =
+            Config::from_toml(include_str!("../../ar-core/fixtures/reference.toml")).unwrap();
         cfg.budget.windows_cpu_base = 0;
         let tmp = tempfile::tempdir().unwrap();
         let d = Daemon::new(
@@ -1625,7 +1630,7 @@ mod alloc_live_tests {
 
     #[test]
     fn targets_follow_the_mode_and_launch_env_sees_what_a_job_would_get() {
-        let cfg = Config::from_toml(include_str!("../../../config/autorunners.toml")).unwrap();
+        let cfg = Config::from_toml(include_str!("../../ar-core/fixtures/reference.toml")).unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let d = Daemon::new(
             cfg.clone(),

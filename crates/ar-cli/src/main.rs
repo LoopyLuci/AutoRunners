@@ -120,6 +120,25 @@ fn human(op: &str, v: &Value) {
                         .unwrap_or("-")
                 );
             }
+            for r in v["remotes"].as_array().cloned().unwrap_or_default() {
+                println!(
+                    "remote {}: {} | {} busy / {} slots | threads {}/{}{}",
+                    r["name"].as_str().unwrap_or("?"),
+                    if r["reachable"].as_bool() == Some(true) {
+                        r["supervisor"].as_str().unwrap_or("reachable").to_string()
+                    } else {
+                        "UNREACHABLE".to_string()
+                    },
+                    r["slots_busy"],
+                    r["slots_total"],
+                    r["threads_allocated"],
+                    r["thread_budget"],
+                    r["last_error"]
+                        .as_str()
+                        .map(|e| format!(" | {e}"))
+                        .unwrap_or_default()
+                );
+            }
             let t = &v["telemetry"];
             println!("threads allocated {}/{} budget | runner CPU {:.1} threads | runner RAM {:.0} MB | host CPU {:.0}%", t["threads_allocated"], t["thread_budget"], t["runner_cpu_threads"].as_f64().unwrap_or(0.0), t["runner_mem_mb"].as_f64().unwrap_or(0.0), t["host_cpu_percent"].as_f64().unwrap_or(0.0));
             println!(
@@ -146,6 +165,61 @@ fn human(op: &str, v: &Value) {
             if let Some(p) = v["config_problems"].as_array() {
                 for x in p {
                     println!("CONFIG PROBLEM: {}", x.as_str().unwrap_or(""));
+                }
+            }
+        }
+        "fleet" => {
+            println!(
+                "{:<14} {:<12} {:<12} {:<18} {:<12} POOLS",
+                "HOST", "STATE", "SLOTS b/i/t", "THREADS", "RAM"
+            );
+            for h in v["hosts"].as_array().cloned().unwrap_or_default() {
+                let ok = h["reachable"].as_bool() == Some(true);
+                let state = if h["enabled"].as_bool() == Some(false) {
+                    "disabled".to_string()
+                } else if ok {
+                    h["supervisor"].as_str().unwrap_or("?").to_string()
+                } else {
+                    "UNREACHABLE".to_string()
+                };
+                let pools: Vec<String> = h["pools"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|p| p["id"].as_str().unwrap_or("?").to_string())
+                    .collect();
+                println!(
+                    "{:<14} {:<12} {:<12} {:<18} {:<12} {}{}",
+                    format!(
+                        "{}{}",
+                        h["host"].as_str().unwrap_or("?"),
+                        if h["local"].as_bool() == Some(true) {
+                            " *"
+                        } else {
+                            ""
+                        }
+                    ),
+                    state,
+                    format!(
+                        "{}/{}/{}",
+                        h["slots_busy"], h["slots_idle"], h["slots_total"]
+                    ),
+                    format!("{}/{}", h["threads_allocated"], h["thread_budget"]),
+                    format!(
+                        "{:.0}/{:.0} MB",
+                        h["memory_runner_mb"].as_f64().unwrap_or(0.0),
+                        h["memory_budget_mb"].as_f64().unwrap_or(0.0)
+                    ),
+                    pools.join(", "),
+                    if h["stale"].as_bool() == Some(true) {
+                        "  (last known)"
+                    } else {
+                        ""
+                    }
+                );
+                if let (false, Some(e)) = (ok, h["error"].as_str()) {
+                    println!("               {e}");
                 }
             }
         }

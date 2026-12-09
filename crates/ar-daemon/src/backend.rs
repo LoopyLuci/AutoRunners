@@ -1293,9 +1293,10 @@ pub(crate) mod devplat_tests {
     use super::*;
 
     pub(crate) fn ctx(platform: Platform, labels: &[&str]) -> SlotCtx {
-        let c =
-            ar_core::config::Config::from_toml(include_str!("../../../config/autorunners.toml"))
-                .unwrap();
+        let c = ar_core::config::Config::from_toml(include_str!(
+            "../../ar-core/fixtures/reference.toml"
+        ))
+        .unwrap();
         let mut pool = c.pools[0].clone();
         pool.platform = platform;
         pool.labels = labels.iter().map(|s| s.to_string()).collect();

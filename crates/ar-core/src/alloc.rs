@@ -485,7 +485,7 @@ mod tests {
 
     #[test]
     fn shipped_config_pools_cover_every_home() {
-        let c = Config::from_toml(include_str!("../../../config/autorunners.toml")).unwrap();
+        let c = Config::from_toml(include_str!("../fixtures/reference.toml")).unwrap();
         let p = cpu_pools(&c, 24);
         for s in plan(&c) {
             let plat = c.pool(&s.pool).unwrap().platform;
@@ -504,7 +504,7 @@ mod tests {
 
     #[test]
     fn slot_reqs_carry_pool_priority_and_max() {
-        let mut c = Config::from_toml(include_str!("../../../config/autorunners.toml")).unwrap();
+        let mut c = Config::from_toml(include_str!("../fixtures/reference.toml")).unwrap();
         c.pools[0].max_threads_per_runner = Some(6);
         let r = slot_reqs(&c, |n| n.ends_with("td-linux-1"));
         let td = r.iter().find(|s| s.id.ends_with("td-linux-1")).unwrap();
