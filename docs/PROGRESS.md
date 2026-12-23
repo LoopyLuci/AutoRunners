@@ -436,3 +436,65 @@ Sleep/wake:
   cargo-fuzz, runner 2.338.2). Visual Studio 2022 Build Tools with the C++ workload were already present, so `tdx-win` is an
   msvc pool. All three slots pass their health check; registration waits for a valid `gh` login on vega-box.
 
+
+## 2026-12-22: a rustup home per slot (deployed the same day, see below)
+
+- Failure: on the same `td-ci` user, Transferd's `fuzz smoke` (`dtolnay/rust-toolchain@nightly`, started 19:27:14Z) and
+  ModelMistress's `rust` job (`@stable`, 19:27:19Z) shared `~/.rustup`. The default flipped between them and
+  `cargo clippy` failed with "'cargo-clippy' is not installed for the toolchain 'nightly-x86_64-unknown-linux-gnu'".
+  Windows slots had the same fault through the shared `C:\ar\rust\rustup`.
+- Fix: every slot gets its own `RUSTUP_HOME`, with `toolchains` and `update-hashes` linked to the shared one (README,
+  "Rust toolchains in slots"). `prepare` creates and resets it: `slot.sh rustup-home` (run as the slot user) in WSL,
+  `backend::seed_rustup_home` on Windows. `provision` still installs into the shared home.
+- Checked: unit tests for both implementations (the WSL one runs `slot.sh` in bash). Against real rustup, using
+  throwaway homes: in `td-ci`, `rustup default nightly` in one home reproduced the clippy error there while the other
+  stayed on stable and compiled; on Windows the junctioned toolchain ran and compiled, and unsetting one home's
+  default left the other alone. The shared settings did not change.
+- Not checked: a `rustup toolchain install` that writes through the links, and a real CI job. Both need the daemon
+  redeployed (`scripts\deploy.ps1`, which restarts the service: pause the pools first).
+
+## 2026-12-22: root does no file work where jobs can write (deployed the same day, see below)
+
+- Flaw, found by reading the code: in WSL slots, root acted on paths the shared job user can write. The rustup primer
+  self-heal ran `~/.cargo/bin/rustup` as root. `slot.sh health` sourced the slot's `.env` as root and wrote and
+  re-owned probe files in `_work`. `prepare` wrote and re-owned `.env` and `.path` through whatever was there.
+  `provision.sh` copied a file from the user's home to another path in it, ran `chown -R` on `~/ar`, and built a
+  sudoers file at the fixed name `/tmp/ar-sudo`.
+- Fix: README, "What runs as root in a WSL distro".
+- Checked: `cargo test` (119 passed, 2 ignored: they need a DevPlat binary), clippy with warnings denied, fmt. Six of
+  the seven new tests failed before the fix; the seventh checks that `config` still works. They run the scripts in Git
+  Bash with stand-ins for `id` and `runuser`; `provision.sh` is only checked as text.
+- Not checked: any run inside a distro. That needs a redeploy (`scripts\deploy.ps1`, pools paused first).
+- One-time step on shivati before adding slots to these pools (root-owned as of today, seen read-only in `td-ci`):
+  `wsl -d td-ci -u root --exec chown -h gh-runner:gh-runner /home/gh-runner/ar/td-linux /home/gh-runner/ar/tdx-linux /home/gh-runner/ar/smn-linux /home/gh-runner/ar/mm-linux`.
+  vega-box was not looked at.
+- Still open: `scripts/bench-linux.sh` (run by hand, as root) has the same fault. A copy is in `td-ci` under
+  `/opt/autorunners`.
+
+## 2026-12-22 22:36 ET: both fixes deployed on shivati
+
+- Release build, the three pools paused while idle, then `scripts\deploy.ps1 -NoBuild`.
+- Checked: the installed executables equal the build; `slot.sh` and `provision.sh` in `td-ci` equal the source
+  with CR removed; all three slots passed their health checks and registered; the one-time `chown` above ran, and
+  nothing under `/home/gh-runner/ar` is root-owned (checked to depth 3).
+- Not checked: a real CI job or `provision` with the new scripts, and a `rustup toolchain install` that writes
+  through the links.
+- Found: a single-pool pause did not survive the restart. The daemon logged "pool X stays paused", and the slots
+  then registered and listened anyway. Cause and fix: next section.
+- vega-box still runs the old build.
+
+## 2026-12-22: a pause was dropped unless the slot was waiting or listening (deployed 22:46 ET)
+
+- Cause: `set_desired` and `reconcile` used `watch::Sender::send`, which fails and keeps the old value when nothing
+  is subscribed. A slot subscribes only while it waits or listens, so a `pause`, `stop` or slot removal sent while
+  it was preparing, health-checking or registering was discarded, although the command reported success. At startup
+  the saved pause went out that way, so it did not hold.
+- Fix: `send_replace`; the listener loop acts on the value it starts with (`Slot::follow_desired`); `reconcile`
+  starts the slots of a paused pool paused. That also covers slots a config change adds to a paused pool, which
+  started running whenever another pool was running.
+- Checked: `daemon::pause_tests`. Its two behaviour tests failed before the fix; the third covers the new helper.
+  `cargo test` (122 passed, 2 ignored), clippy with warnings denied, fmt.
+- Deployed on shivati (`scripts\deploy.ps1 -NoBuild`, the three pools paused first). Checked live: all three stayed
+  paused across the restart, with no health check, registration or listener. Then `smn-win` was resumed and paused
+  again while "registering with GitHub": it ended paused, with no listener process and its registration removed.
+- Not checked live: `stop`, slot removal, and adding slots to a paused pool. vega-box still runs the old build.

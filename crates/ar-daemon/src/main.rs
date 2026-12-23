@@ -150,11 +150,11 @@ fn main() -> anyhow::Result<()> {
         } else {
             d.reconcile(Desired::PauseNow);
         }
+        // `reconcile` started those slots paused; say so in the event log.
         if probs.is_empty() && initial == Desired::Run {
             let (_, pools) = exec::paused_pools(&d);
             for p in pools {
-                let n = d.set_desired(Some(&p), Desired::PauseNow);
-                if n > 0 {
+                if d.slots.read().values().any(|s| s.status.read().pool == p) {
                     d.ev(
                         "lifecycle",
                         "info",

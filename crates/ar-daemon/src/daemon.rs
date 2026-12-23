@@ -62,6 +62,16 @@ pub struct Slot {
     pub job: Mutex<Option<Arc<crate::win::Job>>>,
 }
 
+impl Slot {
+    /// Follow the desired state from now on, starting with what it already is: the first `changed()` returns at
+    /// once, so a pause sent while nothing was subscribed (registration, say) is still acted on.
+    fn follow_desired(&self) -> watch::Receiver<Desired> {
+        let mut rx = self.desired.subscribe();
+        rx.mark_changed();
+        rx
+    }
+}
+
 pub struct Daemon {
     pub cfg: RwLock<Config>,
     pub cfg_path: PathBuf,
@@ -218,7 +228,7 @@ impl Daemon {
             let s = slots.get(&n).unwrap().clone();
             match want.get(&n) {
                 None => {
-                    let _ = s.desired.send(Desired::Remove);
+                    s.desired.send_replace(Desired::Remove);
                     slots.remove(&n);
                     self.ev(
                         "config",
@@ -252,11 +262,11 @@ impl Daemon {
                         self.ev("config", "info", Some(&n), format!("slot settings changed (cpus {}, {} MB, {:?}); it restarts after its current job", ar_core::config::cpu_list(&c.plan.cpus), c.plan.memory_mb, c.pool.mode));
                         // Re-register with the new settings once idle (drain keeps a running job alive).
                         if *s.desired.borrow() == Desired::Run {
-                            let _ = s.desired.send(Desired::PauseDrain);
+                            s.desired.send_replace(Desired::PauseDrain);
                             let s2 = s.clone();
                             tokio::spawn(async move {
                                 tokio::time::sleep(Duration::from_millis(300)).await;
-                                let _ = s2.desired.send(Desired::Run);
+                                s2.desired.send_replace(Desired::Run);
                             });
                         }
                     }
@@ -264,11 +274,18 @@ impl Daemon {
             }
         }
         let done_counts = self.jobs.count_by_slot();
+        // A pool the user paused stays paused: at startup, and when a config change adds slots to it.
+        let (all_paused, paused) = crate::exec::paused_pools(self);
         for (n, c) in want {
             if slots.contains_key(&n) {
                 continue;
             }
-            let s = Self::new_slot(c, initial, done_counts.get(&n).copied().unwrap_or(0));
+            let start = if all_paused || paused.contains(&c.pool.id) {
+                Desired::PauseNow
+            } else {
+                initial
+            };
+            let s = Self::new_slot(c, start, done_counts.get(&n).copied().unwrap_or(0));
             slots.insert(n.clone(), s.clone());
             let d = self.clone();
             tokio::spawn(async move {
@@ -945,7 +962,7 @@ impl Daemon {
         // fill the pipe and stall the runner.
         let mut out = Box::pin(lossy_lines(r.child.stdout.take().unwrap()));
         let mut err = Box::pin(lossy_lines(r.child.stderr.take().unwrap()));
-        let mut drx = s.desired.subscribe();
+        let mut drx = s.follow_desired();
         let mut grx = self.generation.subscribe();
         let re_run = regex::Regex::new(r"Running job: (.+)$").unwrap();
         let re_done = regex::Regex::new(r"Job (.+) completed with result: (\w+)").unwrap();
@@ -1093,7 +1110,8 @@ impl Daemon {
         let mut n = 0;
         for s in self.slots.read().values() {
             if pool.map(|p| s.status.read().pool == p).unwrap_or(true) {
-                let _ = s.desired.send(d);
+                // Not `send`: it drops the value when nothing is subscribed, which loses the pause.
+                s.desired.send_replace(d);
                 if d == Desired::Run {
                     s.health_now.notify_one();
                 }
@@ -1507,6 +1525,70 @@ mod streak_tests {
     #[test]
     fn zero_disables_quarantine() {
         assert_eq!(infra_streak(9, false, 0), (10, false));
+    }
+}
+
+/// Pause, stop and remove must reach a slot whatever it is doing. A slot task subscribes to its desired state
+/// only while it waits or listens: during prepare, the health check and registration nothing is subscribed.
+#[cfg(test)]
+mod pause_tests {
+    use super::*;
+
+    fn daemon(dir: &std::path::Path) -> (D, Config) {
+        let cfg = Config::from_toml(include_str!("../../ar-core/fixtures/reference.toml")).unwrap();
+        let d = Daemon::new(cfg.clone(), dir.join("c.toml"), dir.into(), "t".into());
+        (d, cfg)
+    }
+
+    #[test]
+    fn a_pause_is_kept_when_nothing_is_subscribed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (d, cfg) = daemon(tmp.path());
+        let p = plan(&cfg).remove(0);
+        let s = Daemon::new_slot(d.ctx_for(&cfg, &p), Desired::Run, 0);
+        d.slots.write().insert(p.name.clone(), s.clone());
+        assert_eq!(d.set_desired(Some(&p.pool), Desired::PauseNow), 1);
+        assert_eq!(*s.desired.borrow(), Desired::PauseNow);
+    }
+
+    #[test]
+    fn a_listener_sees_a_pause_sent_before_it_subscribed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (d, cfg) = daemon(tmp.path());
+        let p = plan(&cfg).remove(0);
+        let s = Daemon::new_slot(d.ctx_for(&cfg, &p), Desired::Run, 0);
+        s.desired.send_replace(Desired::PauseNow);
+        let rx = s.follow_desired();
+        assert!(rx.has_changed().unwrap(), "changed() must return at once");
+        assert_eq!(*rx.borrow(), Desired::PauseNow);
+    }
+
+    #[test]
+    fn new_slots_of_a_paused_pool_start_paused() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("paused-pools"), "td-win").unwrap();
+        let (d, _) = daemon(tmp.path());
+        // Never driven: a current-thread runtime runs tasks only inside `block_on`, so no slot task starts and
+        // nothing touches a real work dir, distro or forge. Do not add an await here.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _in_rt = rt.enter();
+        d.reconcile(Desired::Run);
+        let slots = d.slots.read();
+        assert!(slots.values().any(|s| s.status.read().pool == "td-win"));
+        for s in slots.values() {
+            let (name, pool) = {
+                let st = s.status.read();
+                (st.name.clone(), st.pool.clone())
+            };
+            let want = if pool == "td-win" {
+                Desired::PauseNow
+            } else {
+                Desired::Run
+            };
+            assert_eq!(*s.desired.borrow(), want, "{name}");
+        }
     }
 }
 
