@@ -134,6 +134,16 @@ impl SlotCtx {
             Platform::Wsl => format!("{}/rustup-slots/{}", self.base(), self.plan.name),
         })
     }
+    /// This WSL slot's own cargo home, or `None` when the pool sets `CARGO_HOME` itself (Windows slots share one).
+    ///
+    /// `Swatinem/rust-cache`'s post step deletes crate sources and the files that were in `bin` before the job: in a
+    /// shared home, one job deletes what another is building with.
+    pub fn slot_cargo_home(&self) -> Option<String> {
+        if self.pool.platform != Platform::Wsl || self.pool.env.contains_key("CARGO_HOME") {
+            return None;
+        }
+        Some(format!("{}/cargo-slots/{}", self.base(), self.plan.name))
+    }
     /// The arguments of `devplat runner` for one ephemeral claim (one job per slot life).
     pub fn devplat_args(&self) -> Option<Vec<String>> {
         let d = self.devplat.as_ref()?;
@@ -231,8 +241,19 @@ impl SlotCtx {
                 }
             }
             Platform::Wsl => {
-                let h = format!("/home/{}", self.user());
-                e.insert("PATH".into(), format!("{h}/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"));
+                let cargo = match self.slot_cargo_home() {
+                    Some(home) => {
+                        e.insert("CARGO_HOME".into(), home.clone());
+                        home
+                    }
+                    None => format!("/home/{}/.cargo", self.user()),
+                };
+                e.insert(
+                    "PATH".into(),
+                    format!(
+                        "{cargo}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                    ),
+                );
                 e.insert("LANG".into(), "C.UTF-8".into());
                 e.insert("TMPDIR".into(), format!("{d}/_tmp"));
                 e.insert("RUNNER_TOOL_CACHE".into(), format!("{d}/toolcache"));
@@ -547,26 +568,9 @@ pub async fn prepare(ctx: &SlotCtx, gh: &crate::github::Gh) -> Result<()> {
                     ctx.runner_version
                 )
             };
-            let (rc, o) = wsl(
-                ctx.distro(),
-                "root",
-                &[
-                    "/opt/autorunners/slot.sh",
-                    "prepare",
-                    ctx.user(),
-                    &ctx.dir(),
-                    &pkg,
-                    ctx.slot_rustup_home().as_deref().unwrap_or("-"),
-                ],
-                Some(&ctx.env_file()),
-                300,
-            )
-            .await?;
-            if rc != 0 {
-                bail!("prepare failed: {o}");
-            }
             // Self-heal a missing/broken rustup primer (deleted under us once by job-time tooling;
             // the shims in ~/.cargo/bin dangle without it and every slot then fails health).
+            // Before `prepare`, which copies the shared `bin` into the slot's cargo home.
             let script = wsl_heal_script(ctx.user());
             let (rc, o) = wsl(
                 ctx.distro(),
@@ -578,6 +582,25 @@ pub async fn prepare(ctx: &SlotCtx, gh: &crate::github::Gh) -> Result<()> {
             .await?;
             if rc != 0 {
                 bail!("rustup primer self-heal failed: {o}");
+            }
+            let (rc, o) = wsl(
+                ctx.distro(),
+                "root",
+                &[
+                    "/opt/autorunners/slot.sh",
+                    "prepare",
+                    ctx.user(),
+                    &ctx.dir(),
+                    &pkg,
+                    ctx.slot_rustup_home().as_deref().unwrap_or("-"),
+                    ctx.slot_cargo_home().as_deref().unwrap_or("-"),
+                ],
+                Some(&ctx.env_file()),
+                300,
+            )
+            .await?;
+            if rc != 0 {
+                bail!("prepare failed: {o}");
             }
             Ok(())
         }
@@ -1434,7 +1457,7 @@ mod rustup_home_tests {
         "\"/home/gh-runner/ar/p/1/_work/x/x\" = \"stable-x86_64-unknown-linux-gnu\"\n",
     );
 
-    fn slot(platform: Platform, n: u32) -> SlotCtx {
+    pub(super) fn slot(platform: Platform, n: u32) -> SlotCtx {
         let mut c = ctx(platform, &[]);
         c.devplat = None;
         c.pool.env.clear();
@@ -1620,6 +1643,143 @@ mod rustup_home_tests {
         );
         seed(&a);
         assert_fresh_slot_home(&a);
+    }
+}
+
+/// `Swatinem/rust-cache`'s post step deletes crate sources and the files that were in `bin` before the job. In a cargo
+/// home the Linux slots share, one job deletes what another is building with.
+#[cfg(test)]
+mod cargo_home_tests {
+    use super::rustup_home_tests::{bash, run_bash, slot};
+    use super::*;
+
+    #[test]
+    fn each_wsl_slot_has_a_cargo_home_of_its_own() {
+        let home = |n| slot(Platform::Wsl, n).env().get("CARGO_HOME").cloned();
+        let (a, b) = (home(1), home(2));
+        assert!(a.is_some(), "no CARGO_HOME");
+        assert_ne!(a, b, "two slots share one cargo home");
+        assert_ne!(a.as_deref(), Some("/home/gh-runner/.cargo"));
+        // Its `bin` is the one on PATH, and the shared one is not.
+        let path = slot(Platform::Wsl, 1).env()["PATH"].clone();
+        assert!(path.starts_with(&format!("{}/bin:", a.unwrap())), "{path}");
+        assert!(!path.contains("/home/gh-runner/.cargo"), "{path}");
+    }
+
+    #[test]
+    fn a_pool_that_sets_cargo_home_keeps_it() {
+        let mut c = slot(Platform::Wsl, 1);
+        c.pool.env.insert("CARGO_HOME".into(), "/opt/cargo".into());
+        assert_eq!(c.env()["CARGO_HOME"], "/opt/cargo");
+        assert_eq!(c.slot_cargo_home(), None);
+    }
+
+    /// A shared home as `provision` leaves it, in a temp folder. `None` without bash or symlinks.
+    struct Homes {
+        bash: &'static str,
+        t: tempfile::TempDir,
+    }
+
+    impl Homes {
+        fn new() -> Option<Self> {
+            let Some(bash) = bash() else {
+                eprintln!("skipped: no bash");
+                return None;
+            };
+            let h = Self {
+                bash,
+                t: tempfile::tempdir().unwrap(),
+            };
+            h.write("shared/bin/rustup", "rustup");
+            h.write("shared/bin/cargo-audit", "audit");
+            h.write("shared/.crates.toml", "tracked");
+            h.write("shared/config.toml", "[net]\n");
+            // rustup's proxies are links to it.
+            let link = format!("cd '{}' && ln -s rustup cargo", h.path("shared/bin"));
+            if run_bash(h.bash, &[], &link).0 != 0 {
+                eprintln!("skipped: this account cannot create symlinks");
+                return None;
+            }
+            Some(h)
+        }
+
+        fn path(&self, rel: &str) -> String {
+            self.t
+                .path()
+                .join(rel)
+                .display()
+                .to_string()
+                .replace('\\', "/")
+        }
+
+        fn write(&self, rel: &str, body: &str) {
+            let p = self.t.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+
+        fn read(&self, rel: &str) -> Option<String> {
+            std::fs::read_to_string(self.t.path().join(rel)).ok()
+        }
+
+        fn is_link(&self, rel: &str) -> bool {
+            std::fs::symlink_metadata(self.t.path().join(rel))
+                .is_ok_and(|m| m.file_type().is_symlink())
+        }
+
+        fn seed(&self, home: &str) -> (i32, String) {
+            let args = ["cargo-home", &self.path("shared"), &self.path(home)];
+            run_bash(self.bash, &args, SLOT_SH)
+        }
+    }
+
+    #[test]
+    fn a_job_can_clean_its_cargo_home_without_harming_anyone_else() {
+        let Some(h) = Homes::new() else { return };
+        for slot in ["a", "b"] {
+            let (rc, o) = h.seed(slot);
+            assert_eq!(rc, 0, "{o}");
+        }
+        // What a job and rust-cache's post step do in slot a.
+        for gone in ["a/bin/rustup", "a/bin/cargo-audit"] {
+            std::fs::remove_file(h.t.path().join(gone)).unwrap();
+        }
+        h.write("a/bin/from-the-job", "x");
+        h.write("a/config.toml", "planted");
+        h.write("a/credentials.toml", "token");
+        h.write("a/registry/src/crate/lib.rs", "downloaded");
+        for kept in ["shared", "b"] {
+            assert_eq!(h.read(&format!("{kept}/bin/rustup")).unwrap(), "rustup");
+            assert_eq!(h.read(&format!("{kept}/bin/cargo-audit")).unwrap(), "audit");
+        }
+        // The next job in slot a.
+        let (rc, o) = h.seed("a");
+        assert_eq!(rc, 0, "{o}");
+        assert_eq!(h.read("a/bin/rustup").unwrap(), "rustup");
+        assert_eq!(h.read("a/bin/cargo-audit").unwrap(), "audit");
+        assert!(h.is_link("a/bin/cargo"), "the proxy is not a link");
+        assert_eq!(h.read("a/bin/cargo").unwrap(), "rustup");
+        // `cargo install` of a preinstalled tool stays a no-op: the record comes with the program.
+        assert_eq!(h.read("a/.crates.toml").unwrap(), "tracked");
+        assert_eq!(h.read("a/config.toml").unwrap(), "[net]\n");
+        assert_eq!(h.read("a/bin/from-the-job"), None);
+        assert_eq!(h.read("a/credentials.toml"), None);
+        // Downloads are kept from job to job.
+        assert_eq!(h.read("a/registry/src/crate/lib.rs").unwrap(), "downloaded");
+    }
+
+    #[test]
+    fn seeding_never_resets_the_shared_home() {
+        let Some(h) = Homes::new() else { return };
+        // A job can put a link to the shared home where the slot's home goes.
+        let link = format!("ln -s '{}' '{}'", h.path("shared"), h.path("a"));
+        assert_eq!(run_bash(h.bash, &[], &link).0, 0);
+        let (rc, o) = h.seed("a");
+        assert_eq!(rc, 0, "{o}");
+        assert!(!h.is_link("a"));
+        let (rc, o) = h.seed("shared");
+        assert_ne!(rc, 0, "{o}");
+        assert_eq!(h.read("shared/bin/cargo-audit").unwrap(), "audit");
     }
 }
 
@@ -1849,6 +2009,17 @@ mod root_boundary_tests {
         assert!(!s.exists("slot/1/.runner") && !s.exists("slot/1/_work/left-over"));
         assert!(s.exists("slot/1/_work") && s.exists("slot/1/_tmp"));
         assert!(!s.take_log().contains("chown"));
+    }
+
+    #[test]
+    fn prepare_sets_up_the_cargo_home_it_is_given() {
+        let Some(s) = Sandbox::new() else { return };
+        s.write("home/.cargo/bin/cargo-audit", "x");
+        let (d, cargo) = (s.path("slot/1"), s.path("cargo"));
+        let args = ["prepare", "gh-runner", &d, "-", "-", &cargo];
+        let (rc, o) = s.run("slot.sh", 0, false, "PATH=/x\n", &args);
+        assert_eq!(rc, 0, "{o}");
+        assert_eq!(s.read("cargo/bin/cargo-audit"), "x");
     }
 
     #[test]

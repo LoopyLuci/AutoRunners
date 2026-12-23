@@ -498,3 +498,79 @@ Sleep/wake:
   paused across the restart, with no health check, registration or listener. Then `smn-win` was resumed and paused
   again while "registering with GitHub": it ended paused, with no listener process and its registration removed.
 - Not checked live: `stop`, slot removal, and adding slots to a paused pool. vega-box still runs the old build.
+
+## 2026-12-22 23:38 ET: both commits deployed on vega-box
+
+- Copied `autorunnersd.exe` and `autorunners.exe` built on shivati (no CPU-specific flags) into
+  `%LOCALAPPDATA%\Programs\AutoRunners`, swapped them in and restarted the `AutoRunners Service` task. The old
+  ones are kept beside them as `*.prev.exe`. vega-box was paused before and was left paused.
+- Checked: the copies' hashes; the daemon came back "starting paused" with no listeners; the scripts in
+  `Ubuntu-24.04-CI` equal the source; the full health check passed on all three paused slots; nothing under
+  `/home/gh-runner/ar` is root-owned (checked to depth 4).
+- Noted, older than this update: `cargo-audit` and `cargo-fuzz` are missing from the shared cargo `bin` there
+  (health warns; last found 2026-12-13). `provision` would reinstall them.
+- Not checked: a real job on the new build.
+
+## 2026-12-23 00:39 ET: vega-box resumed; Windows checkout fix and a shared cargo home
+
+- All three pools on vega-box were resumed and took jobs.
+- Transferd's `build relay binaries (Windows)` failed in `actions/checkout` with `Host key verification failed`, as it
+  had the day before the update: the account's global git config rewrites `https://github.com/` to SSH. `tdx-win` now
+  has its own, `GIT_CONFIG_GLOBAL = 'H:\ar\tdx-win.gitconfig'` in `[pool.env]` (the config as it was is beside it,
+  `autorunners.toml.bak-20261223`). The account's git config is unchanged. `actions/checkout` runs
+  `git config --global`, so expect it to add a `safe.directory` line to that file on each job.
+- Checked: the config validated; `git ls-remote --get-url` gives HTTPS with the new file and SSH without it; the slot
+  restarted and is listening. Not checked yet: the job itself. A re-run is queued to start when the run finishes.
+- Found, not fixed: Linux slots share `~/.cargo`, and `Swatinem/rust-cache`'s post step cleans it. In a TransferDaemon
+  job the registry clean started at 05:38:10Z; Transferd's `dependency audit`, compiling `aws-lc-sys` on the other
+  slot, failed at 05:38:12Z with "No such file or directory". With `cache-bin: true` the same step also removes files
+  that were in `~/.cargo/bin` before the job, which would explain the missing `cargo-audit` and `cargo-fuzz` (and may
+  explain the rustup primer deleted on 2026-12-07). Older than today's update.
+- Possible fixes: a cargo home per slot, as for rustup; or `cache-bin: "false"` and `cache-all-crates: "true"` in every
+  workflow that uses that action.
+
+## 2026-12-23: a cargo home per Linux slot (deployed the same day, see below)
+
+- Fix for the above: README, "Cargo homes in Linux slots". `slot.sh cargo-home` (run as the slot user; `prepare` does
+  it), `CARGO_HOME` and `PATH` from `SlotCtx::env`. The primer self-heal now runs before `prepare`, which copies the
+  shared `bin`.
+- Checked: `cargo test` (127 passed, 2 ignored: they need a DevPlat binary), clippy with warnings denied, fmt. Four of
+  the five new tests failed before the fix; the fifth checks that a pool's own `CARGO_HOME` is kept.
+- Not checked: anything against real cargo or rustup. The full health check after a deploy is the first such run
+  (rustup's proxies and a `cargo run` probe through the slot's home).
+- Expect one cold build per Linux slot after the deploy: an empty registry, and source paths that sccache and the cache
+  action have not seen.
+- After deploying, run `provision` on each host to put `cargo-audit` and `cargo-fuzz` back in the shared `bin`
+  (both gone on shivati, `cargo-audit` on vega-box).
+- Windows slots still share one cargo home (shivati has two: `td-win`, `smn-win`), so the same can happen there.
+
+## 2026-12-23 00:53 ET: cargo home per slot deployed on shivati
+
+- Release build, the three idle pools paused, `scripts\deploy.ps1 -NoBuild`. The first run was cancelled by the terminal
+  tool after it had stopped the daemon and before the copy; running it again was enough.
+- Checked: the installed executables equal the build; `slot.sh` and `provision.sh` in `td-ci` equal the source with CR
+  removed; the daemon came back paused; the full health check passed on all three slots while paused, including the
+  `cargo run` probe on `smn-linux` through its own cargo home. In that home: rustup's proxies are links to a copied
+  `rustup`, `cargo` and `rustup` resolve to it, and the toolchain comes from the slot's rustup home. The shared `bin`
+  was not changed. All three pools resumed, registered and are listening.
+- Not checked: a real job, `rustup toolchain install` or `cargo install` in a slot's home.
+- Not done: `provision` (`cargo-audit` and `cargo-fuzz` are still missing), vega-box.
+
+## 2026-12-23 01:01 ET: cargo home per slot deployed on vega-box; Windows runner had no `rustc`
+
+- vega-box was paused with drain while one job ran, then the same build was copied in and `AutoRunners Service`
+  restarted. The previous executables are beside them as `*.af67d0a.exe` (the older `*.prev.exe` are still there).
+- Checked: hashes of the copies; the daemon came back paused; the scripts in `Ubuntu-24.04-CI` equal the source; the
+  full health check passed on all three slots while paused; resumed, all three listening.
+- `tdx-win`'s checkout now passes (its own git config, above). The job then failed in `dtolnay/rust-toolchain` with
+  `rustc: command not found`: `H:\ar\rust\cargo\bin` held only `rustup.exe`. Added the 13 proxies as relative symlinks
+  to it, as on shivati (from an elevated ssh session). With the slot's `PATH` alone, `rustc` and `cargo` now run.
+- Found, not fixed: the Windows health check passed while a job could not find `rustc`. `run_cmd` looks programs up on
+  the daemon's `PATH` when the slot's does not have them, so the account's own Rust answered. It should resolve them
+  with `which_like_runner` on the slot's `PATH`.
+- Windows slots still share a cargo home. `rustup.exe` there is a plain file, so `rust-cache` can delete it after a
+  successful job; `prepare` restores it, but not the proxies.
+- Re-ran Transferd's two failed jobs: `build relay binaries (Windows)` and `dependency audit` both succeeded. Every
+  earlier job of `tdx-win` in the event log had failed. After the job `rustup.exe` had been rewritten and the 13 links
+  were still there.
+- On shivati, `smn-linux` also ran a real job (`mirror`) successfully on the new build.
