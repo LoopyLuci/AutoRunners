@@ -62,8 +62,20 @@ changes the toolchain of every job running beside it.
 is reset to the shared one with default `stable` and no directory overrides. A pool that sets `RUSTUP_HOME` in its `env`
 keeps that value and gets none of this.
 
-Still shared: the toolchains themselves and `CARGO_HOME`. AutoRunners does not serialise two jobs that install or update
-the same toolchain at the same moment.
+Still shared: the toolchains themselves, and `CARGO_HOME` on Windows. AutoRunners does not serialise two jobs that
+install or update the same toolchain at the same moment.
+
+## Cargo homes in Linux slots
+
+Each WSL slot has its own cargo home, `<base>/cargo-slots/<runner name>`, as its jobs' `CARGO_HOME`, with its `bin` on
+`PATH`. The post step of `Swatinem/rust-cache` deletes crate sources and the files that were in `bin` before the job:
+in a shared home, one job deletes what another is building with.
+
+Before every job, `bin`, cargo's install records, its config and any credentials are reset to those of
+`/home/<user>/.cargo`, which `provision` fills. So tools `provision` preinstalls are there for every job, and one a job
+installs itself is gone for the next (the cache action can bring it back). `registry` and `git` stay with the slot, so
+each slot downloads crates for itself. A pool that sets `CARGO_HOME` in its `env` keeps that value and gets none of
+this. Windows slots still share `<base>\rust\cargo`.
 
 ## What runs as root in a WSL distro
 
@@ -76,8 +88,9 @@ in that user's home. Root does no file work there:
 - `provision.sh` does everything under the user's home in `sudo -u` blocks. The rustup primer self-heal runs as the
   slot user.
 
-This protects root. It does not separate jobs from each other: they share the user, its toolchains and `~/.cargo`, the
-runner packages and each other's slot directories, so a job can affect later jobs, including other repositories'.
+This protects root. It does not separate jobs from each other: they share the user, its toolchains, the `~/.cargo` that
+slots copy from, the runner packages and each other's slot directories, so a job can affect later jobs, including other
+repositories'.
 
 Upgrading: earlier versions could leave a pool folder (`<base>/<pool>`) owned by root. Its existing slots keep working,
 but a new slot cannot be made in it. Hand it over once, with the pools paused:

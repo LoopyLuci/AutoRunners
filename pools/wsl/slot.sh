@@ -3,8 +3,9 @@
 # All slots share one user, so any job can write, replace or symlink anything in a slot directory. Root does no file
 # work there: prepare, health, config and sccache-stats hand over to the slot user (their first argument) before they
 # touch a file, and `run` drops to it inside the scope.
-#   slot.sh prepare <user> <slotdir> <runner-tgz> [<rustup-home>]   (reads the slot .env on stdin)
+#   slot.sh prepare <user> <slotdir> <runner-tgz> [<rustup-home>] [<cargo-home>]   (reads the slot .env on stdin)
 #   slot.sh rustup-home <shared-home> <slot-home>      (run as the slot user; "prepare" does it)
+#   slot.sh cargo-home  <shared-home> <slot-home>      (run as the slot user; "prepare" does it)
 #   slot.sh health  <user> <slotdir> <threads> <full:0|1> <sccache:0|1> <min_free_gb>   (reads the slot .env on stdin)
 #   slot.sh config  <user> <slotdir> <url> <name> <labels> <nodefault:0|1>   (reads the registration token on stdin)
 #   slot.sh run     <unit> <user> <slotdir> <cpus> <mem_mb> <swap_mb> [command args...]   (default command: ./run.sh)
@@ -42,11 +43,31 @@ rustup-home)
          /^\[/ { overrides = ($0 == "[overrides]") }
          !overrides && !/^default_toolchain/' "$S/settings.toml" > "$R/settings.toml" || exit 1
   else rm -f "$R/settings.toml"; fi ;;
+cargo-home)
+  # A cargo home of the slot's own. Swatinem/rust-cache's post step deletes crate sources and the files that were in
+  # `bin` before the job, so in a shared home one job deletes what another is building with.
+  # Before every job `bin`, cargo's record of what is installed there and the config are reset to the shared home's,
+  # and any credentials are removed. `registry` and `git` stay.
+  S=$1 C=$2
+  [ "$(id -u)" != 0 ] || { echo "cargo-home runs as the slot user"; exit 64; }
+  [ -n "$C" ] || { echo "no cargo home given"; exit 64; }
+  [ ! -L "$C" ] || rm -f "$C" || exit 1   # a job's link: resetting through it would reset what it points at
+  [ ! "$C" -ef "$S" ] || { echo "$C is the shared cargo home"; exit 64; }
+  mkdir -p "$C" || exit 1
+  rm -rf "$C/bin" "$C/.crates.toml" "$C/.crates2.json" "$C/config" "$C/config.toml" "$C/credentials" "$C/credentials.toml" || exit 1
+  # -a keeps rustup's proxies as links to the copied rustup.
+  if [ -d "$S/bin" ]; then cp -a "$S/bin" "$C/bin" || exit 1; else mkdir "$C/bin" || exit 1; fi
+  for f in .crates.toml .crates2.json config config.toml; do
+    [ ! -f "$S/$f" ] || cp "$S/$f" "$C/$f" || exit 1
+  done ;;
 prepare)
-  U=$1 D=$2 PKG=$3 RH=${4:--}
+  U=$1 D=$2 PKG=$3 RH=${4:--} CH=${5:--}
   # stdin is the .env, read below.
   if [ "$RH" != - ]; then
     bash "$0" rustup-home "$(getent passwd "$U" | cut -d: -f6)/.rustup" "$RH" </dev/null || { echo "rustup home setup failed: $RH"; exit 2; }
+  fi
+  if [ "$CH" != - ]; then
+    bash "$0" cargo-home "$(getent passwd "$U" | cut -d: -f6)/.cargo" "$CH" </dev/null || { echo "cargo home setup failed: $CH"; exit 2; }
   fi
   mkdir -p "$D" || { echo "cannot create $D as $U. If ${D%/*} is root's (older versions left it so), run once as root: chown $U: ${D%/*}"; exit 2; }
   if [ "$PKG" != "-" ] && [ ! -x "$D/run.sh" ]; then tar xzf "$PKG" -C "$D" || { echo "extract failed"; exit 2; }; fi
@@ -140,5 +161,5 @@ stats)
   echo "vm $(nproc) $(awk '/MemTotal/{print $2}' /proc/meminfo) $(awk '/MemAvailable/{print $2}' /proc/meminfo) $(awk '{print $1}' /proc/loadavg)" ;;
 sccache-stats)
   U=$1 SD=$2 PORT=$3; cd "$SD" 2>/dev/null && SCCACHE_SERVER_PORT="$PORT" /usr/local/bin/sccache --show-stats --stats-format json 2>/dev/null ;;
-*) echo "usage: slot.sh prepare|rustup-home|health|config|run|cpus|stop|stats|sccache-stats"; exit 64 ;;
+*) echo "usage: slot.sh prepare|rustup-home|cargo-home|health|config|run|cpus|stop|stats|sccache-stats"; exit 64 ;;
 esac
