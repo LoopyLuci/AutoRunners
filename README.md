@@ -62,20 +62,33 @@ changes the toolchain of every job running beside it.
 is reset to the shared one with default `stable` and no directory overrides. A pool that sets `RUSTUP_HOME` in its `env`
 keeps that value and gets none of this.
 
-Still shared: the toolchains themselves, and `CARGO_HOME` on Windows. AutoRunners does not serialise two jobs that
-install or update the same toolchain at the same moment.
+Still shared: the toolchains themselves. AutoRunners does not serialise two jobs that install or update the same
+toolchain at the same moment.
 
-## Cargo homes in Linux slots
+## Cargo homes in slots
 
-Each WSL slot has its own cargo home, `<base>/cargo-slots/<runner name>`, as its jobs' `CARGO_HOME`, with its `bin` on
-`PATH`. The post step of `Swatinem/rust-cache` deletes crate sources and the files that were in `bin` before the job:
-in a shared home, one job deletes what another is building with.
+Each slot also has its own cargo home, as its jobs' `CARGO_HOME`, with its `bin` on `PATH`. The post step of
+`Swatinem/rust-cache` deletes crate sources and the files that were in `bin` before the job: in a shared home, one job
+deletes what another is building with.
 
-Before every job, `bin`, cargo's install records, its config and any credentials are reset to those of
-`/home/<user>/.cargo`, which `provision` fills. So tools `provision` preinstalls are there for every job, and one a job
-installs itself is gone for the next (the cache action can bring it back). `registry` and `git` stay with the slot, so
-each slot downloads crates for itself. A pool that sets `CARGO_HOME` in its `env` keeps that value and gets none of
-this. Windows slots still share `<base>\rust\cargo`.
+| | Shared home (`provision` fills it) | A slot's own home (its jobs' `CARGO_HOME`) |
+| --- | --- | --- |
+| Windows | `<base>\rust\cargo` | `<base>\rust\cargo-slots\<runner name>` |
+| WSL | `/home/<user>/.cargo` | `<base>/cargo-slots/<runner name>` |
+
+Before every job, `bin`, cargo's install records, its config and any credentials are reset to those of the shared home.
+So tools `provision` preinstalls are there for every job, and one a job installs itself is gone for the next (the cache
+action can bring it back). `registry` and `git` stay with the slot, so each slot downloads crates for itself. A pool
+that sets `CARGO_HOME` in its `env` keeps that value and gets none of this.
+
+On Windows the slot's `bin` gets a copy of `rustup.exe`, and rustup's proxies (`cargo.exe`, `rustc.exe`, ...) are hard
+links to that copy. The daemon is not elevated, so it cannot count on making symlinks. rust-cache deletes hard links
+as it does any file; the next job gets them again.
+
+A pool that sets `PATH` in its `env` replaces the whole `PATH`, the cargo `bin` included. If its jobs or its health
+check need Rust, list the slot's `bin` there; that works only for a pool with one slot, because every slot of a pool gets
+the same `PATH`. The Windows health check looks for `rustup`, `rustc` and `cargo` on the slot's `PATH` only, as a job
+does, and fails without them.
 
 ## What runs as root in a WSL distro
 

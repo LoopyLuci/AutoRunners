@@ -574,3 +574,24 @@ Sleep/wake:
   earlier job of `tdx-win` in the event log had failed. After the job `rustup.exe` had been rewritten and the 13 links
   were still there.
 - On shivati, `smn-linux` also ran a real job (`mirror`) successfully on the new build.
+
+## 2026-12-23: Windows health check looks on the slot's PATH; a cargo home per Windows slot (not deployed)
+
+- Health check: `win_health` now finds `pwsh`, `rustup`, `rustc` and `cargo` with `which_like_runner` on the slot's
+  `PATH` and fails when they are not there (`run_slot_cmd`). Both tests for it failed before the fix: the account's
+  own `rustup` answered.
+- Cargo homes: README, "Cargo homes in slots". `prepare` builds `<base>\rust\cargo-slots\<runner name>` from the shared
+  home, with rustup's proxies as hard links to the slot's own `rustup.exe` (no privilege needed). `provision` still
+  installs into the shared homes.
+- Checked: `cargo test`, clippy with warnings denied, fmt. Once, with real rustup 1.29.3 in a scratch folder (not
+  `C:\ar`): after `prepare`, the full health check's Rust checks passed through the slot's `bin`, including the probe
+  build, and passed again after every file in `bin` was deleted and `prepare` ran again.
+- **Before deploying to shivati:** `smn-win` sets its own `PATH` in `config/autorunners.toml`, with no cargo `bin` on
+  it, and its health check passed only through the daemon's `PATH`. With this build it fails on `rustup`,
+  `rust:stable-msvc` and `cargo-build`, and the slot will not register. Either add
+  `C:\ar\rust\cargo-slots\ar-shivati-smn-win-1\bin` to that `PATH`, or decide that the pool needs no Rust and change
+  the check.
+- Not checked: a real job, `dtolnay/rust-toolchain` or `Swatinem/rust-cache` against a slot's home, or a deploy on
+  either host.
+- Expect one cold build per Windows slot after the deploy: an empty registry. The registry in `<base>\rust\cargo` is
+  no longer used by slots and stays on disk.
