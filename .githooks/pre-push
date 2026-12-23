@@ -1,0 +1,13 @@
+#!/bin/sh
+# AutoRunners: run the local CI before every push. GitHub Actions is not used.
+# Turn it on once per clone: git config core.hooksPath .githooks
+# Skip once: git push --no-verify
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+for py in python3 python "py -3"; do
+  if $py -c 'import sys; raise SystemExit(sys.version_info < (3, 9))' >/dev/null 2>&1; then
+    exec $py ci/pipeline.py
+  fi
+done
+echo "pre-push: Python 3.9 or newer is needed for the local checks (skip once: git push --no-verify)" >&2
+exit 1
