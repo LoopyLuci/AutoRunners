@@ -134,15 +134,25 @@ impl SlotCtx {
             Platform::Wsl => format!("{}/rustup-slots/{}", self.base(), self.plan.name),
         })
     }
-    /// This WSL slot's own cargo home, or `None` when the pool sets `CARGO_HOME` itself (Windows slots share one).
+    /// The cargo home `provision` installs into, common to this platform's slots.
+    pub fn shared_cargo_home(&self) -> String {
+        match self.pool.platform {
+            Platform::Windows => format!(r"{}\rust\cargo", self.base()),
+            Platform::Wsl => format!("/home/{}/.cargo", self.user()),
+        }
+    }
+    /// This slot's own cargo home, or `None` when the pool sets `CARGO_HOME` itself.
     ///
     /// `Swatinem/rust-cache`'s post step deletes crate sources and the files that were in `bin` before the job: in a
     /// shared home, one job deletes what another is building with.
     pub fn slot_cargo_home(&self) -> Option<String> {
-        if self.pool.platform != Platform::Wsl || self.pool.env.contains_key("CARGO_HOME") {
+        if self.pool.env.contains_key("CARGO_HOME") {
             return None;
         }
-        Some(format!("{}/cargo-slots/{}", self.base(), self.plan.name))
+        Some(match self.pool.platform {
+            Platform::Windows => format!(r"{}\rust\cargo-slots\{}", self.base(), self.plan.name),
+            Platform::Wsl => format!("{}/cargo-slots/{}", self.base(), self.plan.name),
+        })
     }
     /// The arguments of `devplat runner` for one ephemeral claim (one job per slot life).
     pub fn devplat_args(&self) -> Option<Vec<String>> {
@@ -221,12 +231,15 @@ impl SlotCtx {
                             && !p.to_lowercase().starts_with(r"c:\ci\")
                     })
                     .collect();
+                let cargo = self
+                    .slot_cargo_home()
+                    .unwrap_or_else(|| self.shared_cargo_home());
                 let path = format!(
-                    r"C:\Program Files\Git\bin;C:\Program Files\Git\usr\bin;{b}\rust\cargo\bin;{b}\bin;{}",
+                    r"C:\Program Files\Git\bin;C:\Program Files\Git\usr\bin;{cargo}\bin;{b}\bin;{}",
                     keep.join(";")
                 );
                 e.insert("PATH".into(), path);
-                e.insert("CARGO_HOME".into(), format!(r"{b}\rust\cargo"));
+                e.insert("CARGO_HOME".into(), cargo);
                 e.insert("TEMP".into(), format!(r"{d}\_tmp"));
                 e.insert("TMP".into(), format!(r"{d}\_tmp"));
                 e.insert("RUNNER_TOOL_CACHE".into(), format!(r"{d}\toolcache"));
@@ -246,7 +259,7 @@ impl SlotCtx {
                         e.insert("CARGO_HOME".into(), home.clone());
                         home
                     }
-                    None => format!("/home/{}/.cargo", self.user()),
+                    None => self.shared_cargo_home(),
                 };
                 e.insert(
                     "PATH".into(),
@@ -285,6 +298,22 @@ impl SlotCtx {
         }
         for (k, v) in &self.pool.env {
             e.insert(k.clone(), v.clone());
+        }
+        e
+    }
+    /// What `provision` runs in: a Windows slot's environment with the shared rustup and cargo homes, which it
+    /// installs into, in place of the slot's own.
+    fn provision_env(&self) -> BTreeMap<String, String> {
+        let mut e = self.env();
+        if self.slot_rustup_home().is_some() {
+            e.insert("RUSTUP_HOME".into(), self.shared_rustup_home());
+        }
+        if let Some(home) = self.slot_cargo_home() {
+            let shared = self.shared_cargo_home();
+            if let Some(path) = e.get_mut("PATH") {
+                *path = path.replace(&home, &shared);
+            }
+            e.insert("CARGO_HOME".into(), shared);
         }
         e
     }
@@ -411,6 +440,20 @@ async fn run_cmd(
                 ),
             }
         }
+    }
+}
+/// Runs a program as a job in the slot would find it: looked up on the slot's `PATH` only. Given a bare name,
+/// `Command` on Windows goes on to the daemon's own `PATH`, so a program the slot does not have would answer.
+async fn run_slot_cmd(
+    prog: &str,
+    args: &[&str],
+    env: &BTreeMap<String, String>,
+    cwd: &str,
+    timeout: u64,
+) -> (i32, String) {
+    match which_like_runner(prog, env.get("PATH").map_or("", String::as_str)) {
+        Some(p) => run_cmd(&p.display().to_string(), args, env, cwd, timeout).await,
+        None => (-1, format!("no {prog} on the slot PATH")),
     }
 }
 pub fn rm_rf(p: &Path) -> Result<()> {
@@ -555,6 +598,91 @@ fn seed_rustup_home(shared: &Path, home: &Path) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- per-slot cargo home (Windows)
+/// rustup's proxies: the programs in cargo's `bin` that are rustup under another name.
+const RUSTUP_PROXIES: [&str; 13] = [
+    "cargo",
+    "cargo-clippy",
+    "cargo-fmt",
+    "cargo-miri",
+    "clippy-driver",
+    "rls",
+    "rust-analyzer",
+    "rust-gdb",
+    "rust-gdbgui",
+    "rust-lldb",
+    "rustc",
+    "rustdoc",
+    "rustfmt",
+];
+
+/// Removes what is at `p`: a file, a folder or a link, never what a link points at.
+fn remove_entry(p: &Path) -> Result<()> {
+    let Ok(m) = std::fs::symlink_metadata(p) else {
+        return Ok(());
+    };
+    if m.file_type().is_symlink() {
+        std::fs::remove_dir(p).or_else(|_| std::fs::remove_file(p))?;
+    } else if m.is_dir() {
+        rm_rf(p)?;
+    } else {
+        std::fs::remove_file(p)?;
+    }
+    Ok(())
+}
+
+/// Set up (or reset, before a job) a Windows slot's own cargo home from the shared one, as `slot.sh cargo-home`
+/// does in WSL: `bin`, cargo's record of what is installed there and the config become the shared home's, and any
+/// credentials are removed. `registry` and `git` stay.
+///
+/// The proxies are hard links to the slot's copy of rustup, because the daemon is not elevated and a symlink needs
+/// a privilege or Developer Mode. rust-cache deletes them, as plain files, after a job; this puts them back.
+fn seed_cargo_home(shared: &Path, home: &Path) -> Result<()> {
+    // A job's link: resetting through it would reset what it points at.
+    if std::fs::symlink_metadata(home).is_ok_and(|m| m.file_type().is_symlink()) {
+        remove_entry(home)?;
+    }
+    std::fs::create_dir_all(home)?;
+    if std::fs::canonicalize(home).ok() == std::fs::canonicalize(shared).ok() {
+        bail!("{} is the shared cargo home", home.display());
+    }
+    const RECORDS: [&str; 4] = [".crates.toml", ".crates2.json", "config", "config.toml"];
+    for x in ["bin", "credentials", "credentials.toml"]
+        .iter()
+        .chain(&RECORDS)
+    {
+        remove_entry(&home.join(x)).with_context(|| format!("clearing {x}"))?;
+    }
+    let bin = home.join("bin");
+    std::fs::create_dir(&bin)?;
+    // Not provisioned yet: `bin` stays empty and the health check reports it.
+    if let Ok(entries) = std::fs::read_dir(shared.join("bin")) {
+        for entry in entries {
+            let from = entry?.path();
+            let proxy = RUSTUP_PROXIES
+                .iter()
+                .any(|p| from.file_name() == Some(format!("{p}.exe").as_ref()));
+            if from.is_file() && !proxy {
+                std::fs::copy(&from, bin.join(from.file_name().unwrap()))
+                    .with_context(|| format!("copying {}", from.display()))?;
+            }
+        }
+    }
+    let rustup = bin.join("rustup.exe");
+    if rustup.is_file() {
+        for p in RUSTUP_PROXIES {
+            std::fs::hard_link(&rustup, bin.join(format!("{p}.exe")))
+                .with_context(|| format!("linking {p} to {}", rustup.display()))?;
+        }
+    }
+    for f in RECORDS {
+        if shared.join(f).is_file() {
+            std::fs::copy(shared.join(f), home.join(f)).with_context(|| format!("copying {f}"))?;
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- prepare
 pub async fn prepare(ctx: &SlotCtx, gh: &crate::github::Gh) -> Result<()> {
     match ctx.pool.platform {
@@ -664,14 +792,14 @@ pub async fn prepare(ctx: &SlotCtx, gh: &crate::github::Gh) -> Result<()> {
             if let Some(sd) = ctx.env().get("SCCACHE_DIR") {
                 std::fs::create_dir_all(sd)?;
             }
-            // Self-heal a missing/broken rustup primer (see the WSL note): without it the shims in
-            // {base}\rust\cargo\bin dangle and health fails at `rustc +toolchain` / `cargo run`.
+            // Self-heal a missing/broken rustup primer (see the WSL note): the slot's cargo home is built from the
+            // one in {base}\rust\cargo\bin, and without it health fails at `rustc +toolchain` / `cargo run`.
             {
                 let primer = windows_primer_path(&ctx.base());
                 let env = ctx.env();
                 let cwd = d.display().to_string();
                 // Probe the primer by absolute path, not by name: a stray `rustup` elsewhere on PATH
-                // would report healthy while the cargo-bin shims (symlinks to this primer) dangle.
+                // would report healthy while the shared primer is missing.
                 let (rc, _) = run_cmd(&primer, &["--version"], &env, &cwd, 30).await;
                 if rc != 0 {
                     if let Some(parent) = Path::new(&primer).parent() {
@@ -696,6 +824,11 @@ pub async fn prepare(ctx: &SlotCtx, gh: &crate::github::Gh) -> Result<()> {
             if let Some(home) = ctx.slot_rustup_home() {
                 seed_rustup_home(Path::new(&ctx.shared_rustup_home()), Path::new(&home))
                     .context("setting up the slot's rustup home")?;
+            }
+            // After the primer self-heal: this copies the shared `bin`.
+            if let Some(home) = ctx.slot_cargo_home() {
+                seed_cargo_home(Path::new(&ctx.shared_cargo_home()), Path::new(&home))
+                    .context("setting up the slot's cargo home")?;
             }
             std::fs::write(d.join(".env"), ctx.env_file())?;
             std::fs::write(
@@ -937,7 +1070,7 @@ async fn win_health(ctx: &SlotCtx, full: bool) -> Vec<CheckResult> {
         Ok(_) => r("ok", "workdir", format!(r"{d}\_work writable")),
         Err(e) => r("fail", "workdir", e.to_string()),
     }
-    let (_, o) = run_cmd(
+    let (_, o) = run_slot_cmd(
         "pwsh",
         &[
             "-NoProfile",
@@ -961,13 +1094,13 @@ async fn win_health(ctx: &SlotCtx, full: bool) -> Vec<CheckResult> {
             None => r("fail", &format!("tool:{t}"), "missing".into()),
         }
     }
-    let (rc, o) = run_cmd("rustup", &["--version"], &env, &d, 60).await;
+    let (rc, o) = run_slot_cmd("rustup", &["--version"], &env, &d, 60).await;
     if rc == 0 {
         r("ok", "rustup", o.lines().next().unwrap_or("").into())
     } else {
         r("fail", "rustup", o)
     }
-    let (rc, o) = run_cmd(
+    let (rc, o) = run_slot_cmd(
         "rustc",
         &["+stable-x86_64-pc-windows-msvc", "-V"],
         &env,
@@ -1005,7 +1138,7 @@ async fn win_health(ctx: &SlotCtx, full: bool) -> Vec<CheckResult> {
         );
         let mut e2 = env.clone();
         e2.insert("SCCACHE_IGNORE_SERVER_IO_ERROR".into(), "0".into());
-        let (rc, o) = run_cmd(
+        let (rc, o) = run_slot_cmd(
             "cargo",
             &["+stable-x86_64-pc-windows-msvc", "run", "-q"],
             &e2,
@@ -1308,11 +1441,7 @@ pub async fn provision(ctx: &SlotCtx, gh: &crate::github::Gh) -> Result<String> 
             for x in ["bin", "pkg", r"rust\cargo", r"rust\rustup", "sccache"] {
                 std::fs::create_dir_all(format!(r"{b}\{x}"))?;
             }
-            let mut env = ctx.env();
-            // Toolchains and settings are installed into the shared home, not the calling slot's.
-            if ctx.slot_rustup_home().is_some() {
-                env.insert("RUSTUP_HOME".into(), ctx.shared_rustup_home());
-            }
+            let env = ctx.provision_env();
             if !Path::new(&format!(r"{b}\rust\cargo\bin\rustup.exe")).exists() {
                 let init = format!(r"{b}\pkg\rustup-init.exe");
                 if !Path::new(&init).exists() {
@@ -1667,11 +1796,163 @@ mod cargo_home_tests {
     }
 
     #[test]
+    fn each_windows_slot_has_a_cargo_home_of_its_own() {
+        let env = |n| slot(Platform::Windows, n).env();
+        let (a, b) = (env(1), env(2));
+        let home = &a["CARGO_HOME"];
+        assert_ne!(home, &b["CARGO_HOME"], "two slots share one cargo home");
+        assert_ne!(home, r"C:\ar\rust\cargo");
+        // Its `bin` is the one on PATH, and the shared one is not.
+        let path = &a["PATH"];
+        assert!(path.contains(&format!(r";{home}\bin;")), "{path}");
+        assert!(!path.contains(r"C:\ar\rust\cargo\bin"), "{path}");
+    }
+
+    #[test]
     fn a_pool_that_sets_cargo_home_keeps_it() {
-        let mut c = slot(Platform::Wsl, 1);
-        c.pool.env.insert("CARGO_HOME".into(), "/opt/cargo".into());
-        assert_eq!(c.env()["CARGO_HOME"], "/opt/cargo");
-        assert_eq!(c.slot_cargo_home(), None);
+        for platform in [Platform::Windows, Platform::Wsl] {
+            let mut c = slot(platform, 1);
+            c.pool.env.insert("CARGO_HOME".into(), "/opt/cargo".into());
+            assert_eq!(c.env()["CARGO_HOME"], "/opt/cargo");
+            assert_eq!(c.slot_cargo_home(), None);
+        }
+    }
+
+    #[test]
+    fn provision_installs_into_the_shared_windows_homes() {
+        let env = slot(Platform::Windows, 1).provision_env();
+        assert_eq!(env["CARGO_HOME"], r"C:\ar\rust\cargo");
+        assert_eq!(env["RUSTUP_HOME"], r"C:\ar\rust\rustup");
+        let path = &env["PATH"];
+        assert!(path.contains(r";C:\ar\rust\cargo\bin;"), "{path}");
+        assert!(!path.contains("cargo-slots"), "{path}");
+    }
+
+    /// A shared Windows home as `provision` leaves it. Its `cargo.exe` stands for a proxy of any kind.
+    fn windows_shared(root: &Path) -> PathBuf {
+        let shared = root.join("shared");
+        std::fs::create_dir_all(shared.join("bin")).unwrap();
+        for (file, body) in [
+            ("bin/rustup.exe", "rustup"),
+            ("bin/cargo.exe", "shared proxy"),
+            ("bin/cargo-audit.exe", "audit"),
+            (".crates.toml", "tracked"),
+            ("config.toml", "[net]\n"),
+        ] {
+            std::fs::write(shared.join(file), body).unwrap();
+        }
+        shared
+    }
+
+    fn read(p: PathBuf) -> Option<String> {
+        std::fs::read_to_string(p).ok()
+    }
+
+    fn is_link(p: &Path) -> bool {
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+    }
+
+    #[test]
+    fn a_windows_job_can_clean_its_cargo_home_without_harming_anyone_else() {
+        use std::io::Write;
+        let t = tempfile::tempdir().unwrap();
+        let shared = windows_shared(t.path());
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        seed_cargo_home(&shared, &a).unwrap();
+        seed_cargo_home(&shared, &b).unwrap();
+        // A job in slot a, then rust-cache's post step, which deletes the plain files in `bin`.
+        for gone in ["bin/rustup.exe", "bin/rustc.exe", "bin/cargo-audit.exe"] {
+            std::fs::remove_file(a.join(gone)).unwrap();
+        }
+        std::fs::write(a.join("bin/from-the-job.exe"), "x").unwrap();
+        std::fs::write(a.join("config.toml"), "planted").unwrap();
+        std::fs::write(a.join("credentials.toml"), "token").unwrap();
+        std::fs::create_dir_all(a.join("registry/src")).unwrap();
+        std::fs::write(a.join("registry/src/lib.rs"), "downloaded").unwrap();
+        for kept in [&shared, &b] {
+            assert_eq!(read(kept.join("bin/rustup.exe")).unwrap(), "rustup");
+            assert_eq!(read(kept.join("bin/cargo-audit.exe")).unwrap(), "audit");
+        }
+        // The next job in slot a.
+        seed_cargo_home(&shared, &a).unwrap();
+        for name in RUSTUP_PROXIES.iter().chain(&["rustup"]) {
+            let p = a.join(format!("bin/{name}.exe"));
+            assert_eq!(read(p).as_deref(), Some("rustup"), "{name}");
+        }
+        assert_eq!(read(a.join("bin/cargo-audit.exe")).unwrap(), "audit");
+        assert_eq!(read(a.join("bin/from-the-job.exe")), None);
+        assert_eq!(read(a.join(".crates.toml")).unwrap(), "tracked");
+        assert_eq!(read(a.join("config.toml")).unwrap(), "[net]\n");
+        assert_eq!(read(a.join("credentials.toml")), None);
+        assert_eq!(read(a.join("registry/src/lib.rs")).unwrap(), "downloaded");
+        // The proxies are the slot's rustup under other names, so what writes to it stays in the slot.
+        let mut own = std::fs::OpenOptions::new()
+            .append(true)
+            .open(a.join("bin/rustup.exe"))
+            .unwrap();
+        own.write_all(b"+").unwrap();
+        drop(own);
+        assert_eq!(read(a.join("bin/cargo.exe")).unwrap(), "rustup+");
+        assert_eq!(read(shared.join("bin/rustup.exe")).unwrap(), "rustup");
+        assert_eq!(read(b.join("bin/cargo.exe")).unwrap(), "rustup");
+    }
+
+    #[test]
+    fn a_read_only_file_does_not_stop_the_next_reset() {
+        let t = tempfile::tempdir().unwrap();
+        let shared = windows_shared(t.path());
+        let a = t.path().join("a");
+        seed_cargo_home(&shared, &a).unwrap();
+        for file in ["config.toml", "bin/rustc.exe"] {
+            let p = a.join(file);
+            let mut perm = std::fs::metadata(&p).unwrap().permissions();
+            perm.set_readonly(true);
+            std::fs::set_permissions(&p, perm).unwrap();
+        }
+        seed_cargo_home(&shared, &a).unwrap();
+        assert_eq!(read(a.join("config.toml")).unwrap(), "[net]\n");
+    }
+
+    #[test]
+    fn seeding_a_windows_home_never_resets_the_shared_one() {
+        let t = tempfile::tempdir().unwrap();
+        let shared = windows_shared(t.path());
+        let a = t.path().join("a");
+        // A job can put a link to the shared home where the slot's home goes, or where its `bin` does.
+        link_dir(&shared, &a).unwrap();
+        seed_cargo_home(&shared, &a).unwrap();
+        assert!(!is_link(&a));
+        rm_rf(&a.join("bin")).unwrap();
+        link_dir(&shared.join("bin"), &a.join("bin")).unwrap();
+        seed_cargo_home(&shared, &a).unwrap();
+        assert!(!is_link(&a.join("bin")));
+        assert!(seed_cargo_home(&shared, &shared).is_err());
+        assert_eq!(read(shared.join("bin/cargo.exe")).unwrap(), "shared proxy");
+        assert_eq!(read(shared.join("config.toml")).unwrap(), "[net]\n");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn prepare_gives_a_windows_slot_its_cargo_home() {
+        let t = tempfile::tempdir().unwrap();
+        // A DevPlat slot: `prepare` needs no runner package for one.
+        let mut c = super::devplat_tests::ctx(Platform::Windows, &[]);
+        c.pool.env.clear();
+        c.pool.sccache = false;
+        c.pool.root = t.path().join("p").display().to_string();
+        // Stands in for rustup, which `prepare` only asks for its version: Windows' own curl answers that.
+        let bin = t.path().join(r"rust\cargo\bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let curl = format!(
+            r"{}\System32\curl.exe",
+            std::env::var("SystemRoot").unwrap()
+        );
+        std::fs::copy(curl, bin.join("rustup.exe")).unwrap();
+        prepare(&c, &crate::github::Gh::new("no-gh")).await.unwrap();
+        let home = c.slot_cargo_home().expect("no cargo home for the slot");
+        assert!(Path::new(&home).join(r"bin\rustc.exe").is_file());
+        let env = std::fs::read_to_string(Path::new(&c.dir()).join(".env")).unwrap();
+        assert!(env.contains(&format!("CARGO_HOME={home}\n")), "{env}");
     }
 
     /// A shared home as `provision` leaves it, in a temp folder. `None` without bash or symlinks.
@@ -1780,6 +2061,69 @@ mod cargo_home_tests {
         let (rc, o) = h.seed("shared");
         assert_ne!(rc, 0, "{o}");
         assert_eq!(h.read("shared/bin/cargo-audit").unwrap(), "audit");
+    }
+}
+
+/// The Windows health check has to see what a job sees. `Command` looks a bare program name up on the daemon's own
+/// `PATH` when the child's has none, so the account's Rust can answer for a slot that has none.
+#[cfg(all(test, windows))]
+mod win_health_tests {
+    use super::rustup_home_tests::slot;
+    use super::*;
+
+    /// A slot whose `PATH` is one folder of the test's own. The test process has Rust on its `PATH`, as the daemon does.
+    fn slot_with_path(t: &Path) -> (SlotCtx, PathBuf) {
+        let bin = t.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let mut c = slot(Platform::Windows, 1);
+        c.pool.root = t.join("p").display().to_string();
+        c.pool.sccache = false;
+        c.pool.env.insert("PATH".into(), bin.display().to_string());
+        // Whatever is run by mistake must not go off and download a toolchain.
+        c.pool
+            .env
+            .insert("RUSTUP_DIST_SERVER".into(), "http://127.0.0.1:9".into());
+        std::fs::create_dir_all(Path::new(&c.dir()).join("_work")).unwrap();
+        (c, bin)
+    }
+
+    fn check<'a>(checks: &'a [CheckResult], name: &str) -> &'a CheckResult {
+        checks.iter().find(|c| c.name == name).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_program_missing_from_the_slot_path_fails_its_check() {
+        let t = tempfile::tempdir().unwrap();
+        let (c, _) = slot_with_path(t.path());
+        let checks = win_health(&c, true).await;
+        for name in ["rustup", "rust:stable-msvc", "cargo-build"] {
+            let k = check(&checks, name);
+            assert_eq!(k.status, "fail", "{name}: {}", k.detail);
+            assert!(
+                k.detail.contains("on the slot PATH"),
+                "{name}: {}",
+                k.detail
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_program_checked_is_the_one_on_the_slot_path() {
+        let t = tempfile::tempdir().unwrap();
+        let (c, bin) = slot_with_path(t.path());
+        for p in ["rustup", "rustc"] {
+            std::fs::write(
+                bin.join(format!("{p}.cmd")),
+                format!("@echo {p} from the slot\r\n"),
+            )
+            .unwrap();
+        }
+        let checks = win_health(&c, false).await;
+        for (name, p) in [("rustup", "rustup"), ("rust:stable-msvc", "rustc")] {
+            let k = check(&checks, name);
+            assert_eq!(k.status, "ok", "{name}: {}", k.detail);
+            assert_eq!(k.detail, format!("{p} from the slot"));
+        }
     }
 }
 
