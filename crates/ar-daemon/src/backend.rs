@@ -112,6 +112,28 @@ impl SlotCtx {
     pub fn user(&self) -> &str {
         self.pool.user.as_deref().unwrap_or("gh-runner")
     }
+    /// The rustup home `provision` installs toolchains into, common to this platform's slots.
+    pub fn shared_rustup_home(&self) -> String {
+        match self.pool.platform {
+            Platform::Windows => format!(r"{}\rust\rustup", self.base()),
+            Platform::Wsl => format!("/home/{}/.rustup", self.user()),
+        }
+    }
+    /// This slot's own rustup home, or `None` when the pool sets `RUSTUP_HOME` itself.
+    ///
+    /// Jobs run `rustup default <toolchain>` (dtolnay/rust-toolchain does), which writes into the rustup home:
+    /// in a shared one, a job changes the toolchain of every job running beside it.
+    pub fn slot_rustup_home(&self) -> Option<String> {
+        if self.pool.env.contains_key("RUSTUP_HOME") {
+            return None;
+        }
+        Some(match self.pool.platform {
+            Platform::Windows => {
+                format!(r"{}\rust\rustup-slots\{}", self.base(), self.plan.name)
+            }
+            Platform::Wsl => format!("{}/rustup-slots/{}", self.base(), self.plan.name),
+        })
+    }
     /// The arguments of `devplat runner` for one ephemeral claim (one job per slot life).
     pub fn devplat_args(&self) -> Option<Vec<String>> {
         let d = self.devplat.as_ref()?;
@@ -171,6 +193,9 @@ impl SlotCtx {
         e.insert("CARGO_INCREMENTAL".into(), "0".into());
         e.insert("AUTORUNNERS_SLOT".into(), self.plan.name.clone());
         e.insert("AUTORUNNERS_CPUS".into(), cpu_list(cpus));
+        if let Some(home) = self.slot_rustup_home() {
+            e.insert("RUSTUP_HOME".into(), home);
+        }
         let d = self.dir();
         match self.pool.platform {
             Platform::Windows => {
@@ -192,7 +217,6 @@ impl SlotCtx {
                 );
                 e.insert("PATH".into(), path);
                 e.insert("CARGO_HOME".into(), format!(r"{b}\rust\cargo"));
-                e.insert("RUSTUP_HOME".into(), format!(r"{b}\rust\rustup"));
                 e.insert("TEMP".into(), format!(r"{d}\_tmp"));
                 e.insert("TMP".into(), format!(r"{d}\_tmp"));
                 e.insert("RUNNER_TOOL_CACHE".into(), format!(r"{d}\toolcache"));
@@ -411,13 +435,103 @@ fn wsl_primer_path(user: &str) -> String {
     format!("/home/{user}/.cargo/bin/rustup")
 }
 
-/// bash script (run as root in the distro) restoring the primer only when it is missing/broken.
+/// bash script (run as the slot user in the distro) restoring the primer only when it is missing/broken.
+/// It runs the primer, which that user's jobs can replace, so it refuses to run as root.
 fn wsl_heal_script(user: &str) -> String {
     let p = wsl_primer_path(user);
     format!(
-        "P={p}\nif ! \"$P\" --version >/dev/null 2>&1; then\n  mkdir -p \"$(dirname \"$P\")\"\n  curl --proto '=https' --tlsv1.2 -sSf {} -o \"$P.tmp.$$\"\n  chmod +x \"$P.tmp.$$\" && mv \"$P.tmp.$$\" \"$P\"\n  chown {user}:{user} \"$P\"\nfi\n\"$P\" --version >/dev/null\n",
+        "[ \"$(id -u)\" != 0 ] || {{ echo 'the primer self-heal must not run as root'; exit 77; }}\nP={p}\nif ! \"$P\" --version >/dev/null 2>&1; then\n  mkdir -p \"$(dirname \"$P\")\"\n  curl --proto '=https' --tlsv1.2 -sSf {} -o \"$P.tmp.$$\"\n  chmod +x \"$P.tmp.$$\" && mv \"$P.tmp.$$\" \"$P\"\nfi\n\"$P\" --version >/dev/null\n",
         rustup_init_url(Platform::Wsl)
     )
+}
+
+// ---------------------------------------------------------------- per-slot rustup home
+/// The parts of the shared rustup home a slot's own home links to: nothing is downloaded or stored twice.
+const SHARED_RUSTUP_DIRS: [&str; 2] = ["toolchains", "update-hashes"];
+
+/// The shared `settings.toml` as each job starts with it: default toolchain `stable` (what `provision` sets),
+/// no directory overrides. `slot.sh rustup-home` does the same for WSL slots.
+fn slot_rustup_settings(shared: &str) -> String {
+    let mut out = String::from("default_toolchain = \"stable\"\n");
+    let mut overrides = false;
+    for l in shared.lines() {
+        if l.starts_with('[') {
+            overrides = l.trim_end() == "[overrides]";
+        }
+        if !overrides && !l.starts_with("default_toolchain") {
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// A directory junction (`mklink /J`), which unlike a symlink needs no privilege.
+#[cfg(windows)]
+fn link_dir(target: &Path, link: &Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    let o = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output()?;
+    if !o.status.success() {
+        bail!(
+            "linking {} to {}: {}",
+            link.display(),
+            target.display(),
+            String::from_utf8_lossy(&o.stderr).trim()
+        );
+    }
+    Ok(())
+}
+#[cfg(not(windows))]
+fn link_dir(target: &Path, link: &Path) -> Result<()> {
+    Ok(std::os::unix::fs::symlink(target, link)?)
+}
+
+/// Removes a link to a directory, never what it points at.
+fn unlink_dir(link: &Path) -> std::io::Result<()> {
+    if cfg!(windows) {
+        std::fs::remove_dir(link)
+    } else {
+        std::fs::remove_file(link)
+    }
+}
+
+/// Set up (or reset, before a job) a slot's own rustup home over the shared one.
+fn seed_rustup_home(shared: &Path, home: &Path) -> Result<()> {
+    std::fs::create_dir_all(home)?;
+    // Left behind by a job that was stopped in the middle of an install.
+    for d in ["downloads", "tmp"] {
+        rm_rf(&home.join(d))?;
+    }
+    for d in SHARED_RUSTUP_DIRS {
+        let (target, link) = (shared.join(d), home.join(d));
+        std::fs::create_dir_all(&target)?;
+        match std::fs::symlink_metadata(&link) {
+            Ok(m) if m.file_type().is_symlink() => {
+                if std::fs::canonicalize(&link).ok() == std::fs::canonicalize(&target).ok() {
+                    continue;
+                }
+                unlink_dir(&link)?;
+            }
+            // A real directory where the link belongs is something a job made in its private home.
+            Ok(_) => rm_rf(&link)?,
+            Err(_) => {}
+        }
+        link_dir(&target, &link)?;
+    }
+    let settings = home.join("settings.toml");
+    match std::fs::read_to_string(shared.join("settings.toml")) {
+        Ok(s) => std::fs::write(&settings, slot_rustup_settings(&s))?,
+        // Not provisioned yet: the health check reports it.
+        Err(_) => {
+            let _ = std::fs::remove_file(&settings);
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- prepare
@@ -442,6 +556,7 @@ pub async fn prepare(ctx: &SlotCtx, gh: &crate::github::Gh) -> Result<()> {
                     ctx.user(),
                     &ctx.dir(),
                     &pkg,
+                    ctx.slot_rustup_home().as_deref().unwrap_or("-"),
                 ],
                 Some(&ctx.env_file()),
                 300,
@@ -453,7 +568,14 @@ pub async fn prepare(ctx: &SlotCtx, gh: &crate::github::Gh) -> Result<()> {
             // Self-heal a missing/broken rustup primer (deleted under us once by job-time tooling;
             // the shims in ~/.cargo/bin dangle without it and every slot then fails health).
             let script = wsl_heal_script(ctx.user());
-            let (rc, o) = wsl(ctx.distro(), "root", &["bash", "-c", &script], None, 180).await?;
+            let (rc, o) = wsl(
+                ctx.distro(),
+                ctx.user(),
+                &["bash", "-c", &script],
+                None,
+                180,
+            )
+            .await?;
             if rc != 0 {
                 bail!("rustup primer self-heal failed: {o}");
             }
@@ -548,6 +670,10 @@ pub async fn prepare(ctx: &SlotCtx, gh: &crate::github::Gh) -> Result<()> {
                     }
                 }
             }
+            if let Some(home) = ctx.slot_rustup_home() {
+                seed_rustup_home(Path::new(&ctx.shared_rustup_home()), Path::new(&home))
+                    .context("setting up the slot's rustup home")?;
+            }
             std::fs::write(d.join(".env"), ctx.env_file())?;
             std::fs::write(
                 d.join(".path"),
@@ -577,7 +703,7 @@ pub async fn health(ctx: &SlotCtx, full: bool) -> HealthReport {
                 ctx.distro(),
                 "root",
                 &args,
-                None,
+                Some(&ctx.env_file()),
                 if full { 420 } else { 120 },
             )
             .await
@@ -1159,7 +1285,11 @@ pub async fn provision(ctx: &SlotCtx, gh: &crate::github::Gh) -> Result<String> 
             for x in ["bin", "pkg", r"rust\cargo", r"rust\rustup", "sccache"] {
                 std::fs::create_dir_all(format!(r"{b}\{x}"))?;
             }
-            let env = ctx.env();
+            let mut env = ctx.env();
+            // Toolchains and settings are installed into the shared home, not the calling slot's.
+            if ctx.slot_rustup_home().is_some() {
+                env.insert("RUSTUP_HOME".into(), ctx.shared_rustup_home());
+            }
             if !Path::new(&format!(r"{b}\rust\cargo\bin\rustup.exe")).exists() {
                 let init = format!(r"{b}\pkg\rustup-init.exe");
                 if !Path::new(&init).exists() {
@@ -1282,9 +1412,534 @@ mod tests {
         let s = wsl_heal_script("gh-runner");
         assert!(s.contains("P=/home/gh-runner/.cargo/bin/rustup"), "{s}");
         assert!(s.contains(rustup_init_url(Platform::Wsl)), "{s}");
-        assert!(s.contains("chown gh-runner:gh-runner"), "{s}");
+        assert!(!s.contains("chown"), "{s}");
         assert!(s.contains(".tmp.$$"), "{s}");
         assert!(s.contains("if ! \"$P\" --version"), "{s}");
+    }
+}
+
+/// Jobs run `rustup default <toolchain>` (dtolnay/rust-toolchain does), which writes into the rustup home.
+/// A home shared by the slots lets one job change another's toolchain mid-run.
+#[cfg(test)]
+mod rustup_home_tests {
+    use super::devplat_tests::ctx;
+    use super::*;
+
+    const SHARED_SETTINGS: &str = concat!(
+        "version = \"12\"\n",
+        "default_toolchain = \"nightly-x86_64-unknown-linux-gnu\"\n",
+        "profile = \"minimal\"\n",
+        "\n",
+        "[overrides]\n",
+        "\"/home/gh-runner/ar/p/1/_work/x/x\" = \"stable-x86_64-unknown-linux-gnu\"\n",
+    );
+
+    fn slot(platform: Platform, n: u32) -> SlotCtx {
+        let mut c = ctx(platform, &[]);
+        c.devplat = None;
+        c.pool.env.clear();
+        c.pool.root = match platform {
+            Platform::Windows => r"C:\ar\p".into(),
+            Platform::Wsl => "/home/gh-runner/ar/p".into(),
+        };
+        c.plan.n = n;
+        c.plan.name = format!("ar-h-p-{n}");
+        c
+    }
+
+    #[test]
+    fn each_slot_has_a_rustup_home_of_its_own() {
+        for (platform, shared) in [
+            (Platform::Windows, r"C:\ar\rust\rustup"),
+            (Platform::Wsl, "/home/gh-runner/.rustup"),
+        ] {
+            let home = |n| slot(platform, n).env().get("RUSTUP_HOME").cloned();
+            let (a, b) = (home(1), home(2));
+            assert!(a.is_some(), "{platform:?}: no RUSTUP_HOME");
+            assert_ne!(a, b, "{platform:?}: two slots share one rustup home");
+            assert_ne!(a.as_deref(), Some(shared), "{platform:?}");
+            assert_ne!(b.as_deref(), Some(shared), "{platform:?}");
+        }
+    }
+
+    #[test]
+    fn a_pool_that_sets_rustup_home_keeps_it() {
+        let mut c = slot(Platform::Wsl, 1);
+        c.pool
+            .env
+            .insert("RUSTUP_HOME".into(), "/opt/rustup".into());
+        assert_eq!(c.env()["RUSTUP_HOME"], "/opt/rustup");
+    }
+
+    /// A shared home as a past job left it: nightly as default, an override, one installed toolchain.
+    fn shared_home(root: &Path) -> PathBuf {
+        let shared = root.join("shared");
+        std::fs::create_dir_all(shared.join("toolchains").join("stable-x")).unwrap();
+        std::fs::write(shared.join("toolchains/stable-x/marker"), "tc").unwrap();
+        std::fs::write(shared.join("settings.toml"), SHARED_SETTINGS).unwrap();
+        shared
+    }
+
+    fn assert_fresh_slot_home(home: &Path) {
+        let s = std::fs::read_to_string(home.join("settings.toml")).unwrap();
+        assert!(s.contains("default_toolchain = \"stable\"\n"), "{s}");
+        assert!(s.contains("version = \"12\""), "{s}");
+        assert!(s.contains("profile = \"minimal\""), "{s}");
+        assert!(!s.contains("nightly") && !s.contains("overrides"), "{s}");
+        // The toolchains are the shared ones, not a copy.
+        let link = home.join("toolchains");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{} is not a link",
+            link.display()
+        );
+        assert_eq!(
+            std::fs::read_to_string(link.join("stable-x/marker")).unwrap(),
+            "tc"
+        );
+    }
+
+    #[test]
+    fn a_seeded_home_is_private_and_reset_before_each_job() {
+        // A space in the path: junctions are made through `cmd`.
+        let t = tempfile::Builder::new()
+            .prefix("ar rustup ")
+            .tempdir()
+            .unwrap();
+        let shared = shared_home(t.path());
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        seed_rustup_home(&shared, &a).unwrap();
+        seed_rustup_home(&shared, &b).unwrap();
+        assert_fresh_slot_home(&a);
+        assert_fresh_slot_home(&b);
+        // A job in slot a runs `rustup default nightly`: nobody else sees it, and slot a's next job does not either.
+        std::fs::write(a.join("settings.toml"), "default_toolchain = \"nightly\"\n").unwrap();
+        std::fs::create_dir_all(a.join("downloads")).unwrap();
+        std::fs::write(a.join("downloads/x.partial"), "x").unwrap();
+        assert_fresh_slot_home(&b);
+        assert_eq!(
+            std::fs::read_to_string(shared.join("settings.toml")).unwrap(),
+            SHARED_SETTINGS
+        );
+        seed_rustup_home(&shared, &a).unwrap();
+        assert_fresh_slot_home(&a);
+        assert!(!a.join("downloads").exists());
+    }
+
+    #[test]
+    fn seeding_replaces_what_a_job_put_where_the_links_belong() {
+        let t = tempfile::tempdir().unwrap();
+        let shared = shared_home(t.path());
+        let home = t.path().join("a");
+        // A real directory, and a link to somewhere else.
+        std::fs::create_dir_all(home.join("toolchains/own")).unwrap();
+        let other = t.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("keep"), "k").unwrap();
+        link_dir(&other, &home.join("update-hashes")).unwrap();
+        seed_rustup_home(&shared, &home).unwrap();
+        assert_fresh_slot_home(&home);
+        assert!(!shared.join("toolchains/own").exists());
+        std::fs::write(home.join("update-hashes/h"), "h").unwrap();
+        assert!(shared.join("update-hashes/h").is_file());
+        assert!(
+            other.join("keep").is_file(),
+            "the old link's target was deleted"
+        );
+    }
+
+    /// Git Bash on Windows (System32's `bash` is WSL's), plain `bash` elsewhere.
+    pub(super) fn bash() -> Option<&'static str> {
+        if cfg!(windows) {
+            let p = r"C:\Program Files\Git\bin\bash.exe";
+            Path::new(p).is_file().then_some(p)
+        } else {
+            Some("bash")
+        }
+    }
+
+    pub(super) fn run_bash(bash: &str, args: &[&str], script: &str) -> (i32, String) {
+        use std::io::Write;
+        let mut c = std::process::Command::new(bash);
+        c.args(["-s", "--"])
+            .args(args)
+            .env("MSYS", "winsymlinks:nativestrict")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut ch = c.spawn().unwrap();
+        let script = script.replace('\r', "");
+        ch.stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        let o = ch.wait_with_output().unwrap();
+        (
+            o.status.code().unwrap_or(-1),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        )
+    }
+
+    #[test]
+    fn slot_sh_gives_a_slot_its_own_settings_over_the_shared_toolchains() {
+        let Some(bash) = bash() else {
+            eprintln!("skipped: no bash");
+            return;
+        };
+        let t = tempfile::tempdir().unwrap();
+        let sh = |p: &Path| p.display().to_string().replace('\\', "/");
+        let probe = format!("cd '{}' && mkdir d && ln -s \"$PWD/d\" l", sh(t.path()));
+        if run_bash(bash, &[], &probe).0 != 0 {
+            eprintln!("skipped: this account cannot create symlinks");
+            return;
+        }
+        let shared = shared_home(t.path());
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        let seed = |home: &Path| {
+            let (rc, o) = run_bash(bash, &["rustup-home", &sh(&shared), &sh(home)], SLOT_SH);
+            assert_eq!(rc, 0, "{o}");
+        };
+        seed(&a);
+        seed(&b);
+        assert_fresh_slot_home(&a);
+        assert_fresh_slot_home(&b);
+        // A job in slot a runs `rustup default nightly`: nobody else sees it, and slot a's next job does not either.
+        std::fs::write(a.join("settings.toml"), "default_toolchain = \"nightly\"\n").unwrap();
+        assert_fresh_slot_home(&b);
+        assert_eq!(
+            std::fs::read_to_string(shared.join("settings.toml")).unwrap(),
+            SHARED_SETTINGS
+        );
+        seed(&a);
+        assert_fresh_slot_home(&a);
+    }
+}
+
+/// Every job of every slot runs as one user, so a job can write, replace or symlink anything in a slot directory
+/// and in that user's home. Root does no file work there: a planted symlink would send a write anywhere, and a file
+/// a job wrote would be run or sourced as root.
+#[cfg(test)]
+mod root_boundary_tests {
+    use super::rustup_home_tests::{bash, run_bash};
+    use super::*;
+
+    /// `id` says who the script is (`AR_UID`). `runuser` notes the hand-over and, unless `AR_RECORD_ONLY` is set,
+    /// runs the command as that user would. The rest keep real tools and a real `chown` out of the test.
+    const STUBS: [(&str, &str); 9] = [
+        ("id", "#!/bin/sh\nif [ -n \"${2:-}\" ]; then if [ \"$2\" = root ]; then echo 0; else echo 1000; fi; else echo \"$AR_UID\"; fi\n"),
+        ("runuser", "#!/bin/sh\necho \"runuser $*\" >> \"$AR_LOG\"\n[ -z \"$AR_RECORD_ONLY\" ] || exit 0\nshift 3\nAR_UID=1000 exec \"$@\"\n"),
+        ("chown", "#!/bin/sh\necho \"chown $*\" >> \"$AR_LOG\"\n"),
+        ("getent", "#!/bin/sh\necho \"u:x:1000:1000::$AR_HOME:/bin/bash\"\n"),
+        ("sudo", "#!/bin/sh\nexit 0\n"),
+        ("pkg-config", "#!/bin/sh\nexit 0\n"),
+        ("rustup", "#!/bin/sh\necho stub\n"),
+        ("rustc", "#!/bin/sh\necho stub\n"),
+        ("cargo", "#!/bin/sh\necho ar-probe-ok\n"),
+    ];
+
+    struct Sandbox {
+        bash: &'static str,
+        t: tempfile::TempDir,
+    }
+
+    impl Sandbox {
+        /// A slot directory `slot/1`, `slot.sh` and the stubs.
+        fn new() -> Option<Self> {
+            let Some(bash) = bash() else {
+                eprintln!("skipped: no bash");
+                return None;
+            };
+            let s = Self {
+                bash,
+                t: tempfile::Builder::new()
+                    .prefix("ar-root-")
+                    .tempdir()
+                    .unwrap(),
+            };
+            s.write("slot.sh", &SLOT_SH.replace('\r', ""));
+            for (name, body) in STUBS {
+                s.write(&format!("stubs/{name}"), body);
+            }
+            std::fs::create_dir_all(s.t.path().join("home")).unwrap();
+            std::fs::create_dir_all(s.t.path().join("slot/1/_work")).unwrap();
+            Some(s)
+        }
+
+        fn path(&self, rel: &str) -> String {
+            self.t
+                .path()
+                .join(rel)
+                .display()
+                .to_string()
+                .replace('\\', "/")
+        }
+
+        fn write(&self, rel: &str, body: &str) {
+            let p = self.t.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        fn read(&self, rel: &str) -> String {
+            std::fs::read_to_string(self.t.path().join(rel)).unwrap_or_default()
+        }
+
+        fn exists(&self, rel: &str) -> bool {
+            std::fs::symlink_metadata(self.t.path().join(rel)).is_ok()
+        }
+
+        /// What a job does: put a symlink to `victim` where a slot file goes. A plain file where links are refused.
+        fn plant_link(&self, rel: &str) {
+            let (victim, link) = (self.path("victim"), self.path(rel));
+            let cmd = format!("ln -s '{victim}' '{link}' 2>/dev/null || cp '{victim}' '{link}'");
+            let (rc, o) = run_bash(self.bash, &[], &cmd);
+            assert_eq!(rc, 0, "{o}");
+        }
+
+        /// Runs `script` (in the sandbox) with the stubs first on PATH, as `uid`, with `stdin`.
+        fn run(
+            &self,
+            script: &str,
+            uid: u32,
+            record_only: bool,
+            stdin: &str,
+            args: &[&str],
+        ) -> (i32, String) {
+            self.write("stdin", stdin);
+            let driver = format!(
+                "export AR_LOG='{log}' AR_UID={uid} AR_RECORD_ONLY='{record}'\n\
+                 export AR_HOME=\"$(cd '{home}' && pwd)\"\n\
+                 PATH=\"$(cd '{stubs}' && pwd):$PATH\"\n\
+                 bash '{script}' \"$@\" < '{stdin}'\n",
+                log = self.path("log"),
+                record = if record_only { "1" } else { "" },
+                home = self.path("home"),
+                stubs = self.path("stubs"),
+                script = self.path(script),
+                stdin = self.path("stdin"),
+            );
+            run_bash(self.bash, args, &driver)
+        }
+
+        /// The hand-overs and `chown`s since the last call.
+        fn take_log(&self) -> String {
+            let l = self.read("log");
+            let _ = std::fs::remove_file(self.t.path().join("log"));
+            l
+        }
+
+        /// Everything in the slot directory and the file a job aims at.
+        fn snapshot(&self) -> BTreeMap<String, String> {
+            fn walk(p: &Path, out: &mut BTreeMap<String, String>) {
+                let m = std::fs::symlink_metadata(p).unwrap();
+                let what = if m.file_type().is_symlink() {
+                    format!("-> {}", std::fs::read_link(p).unwrap().display())
+                } else if m.is_dir() {
+                    for e in std::fs::read_dir(p).unwrap() {
+                        walk(&e.unwrap().path(), out);
+                    }
+                    "dir".into()
+                } else {
+                    std::fs::read_to_string(p).unwrap()
+                };
+                out.insert(p.display().to_string(), what);
+            }
+            let mut out = BTreeMap::new();
+            walk(&self.t.path().join("slot"), &mut out);
+            walk(&self.t.path().join("victim"), &mut out);
+            out
+        }
+    }
+
+    /// The slot directory as a job can leave it, aimed at `victim`.
+    fn booby_trapped() -> Option<Sandbox> {
+        let s = Sandbox::new()?;
+        s.write("victim", "root's file\n");
+        s.plant_link("slot/1/.env");
+        s.plant_link("slot/1/.path");
+        s.write("slot/1/.runner", "{\"agentId\": 1}\n");
+        s.write("slot/1/_work/left-over", "x");
+        Some(s)
+    }
+
+    #[test]
+    fn as_root_slot_sh_hands_over_to_the_slot_user_before_touching_anything() {
+        let Some(s) = booby_trapped() else { return };
+        let d = s.path("slot/1");
+        let before = s.snapshot();
+        for args in [
+            &["prepare", "gh-runner", &d, "-", "-"][..],
+            &["health", "gh-runner", &d, "1", "1", "0", "0"],
+            &[
+                "config",
+                "gh-runner",
+                &d,
+                "https://example.invalid/r",
+                "n",
+                "l",
+                "0",
+            ],
+            &["sccache-stats", "gh-runner", &d, "4226"],
+        ] {
+            let (rc, o) = s.run("slot.sh", 0, true, "PATH=/usr/bin\n", args);
+            assert_eq!(rc, 0, "{}: {o}", args[0]);
+            assert_eq!(
+                s.take_log(),
+                format!(
+                    "runuser -u gh-runner -- bash {} {}\n",
+                    s.path("slot.sh"),
+                    args.join(" ")
+                ),
+                "{}",
+                args[0]
+            );
+            assert_eq!(s.snapshot(), before, "{} touched the slot as root", args[0]);
+        }
+    }
+
+    #[test]
+    fn a_slot_user_that_is_root_is_refused() {
+        let Some(s) = booby_trapped() else { return };
+        let before = s.snapshot();
+        let (rc, o) = s.run(
+            "slot.sh",
+            0,
+            true,
+            "",
+            &["prepare", "root", &s.path("slot/1"), "-", "-"],
+        );
+        assert_ne!(rc, 0, "{o}");
+        assert_eq!(s.take_log(), "");
+        assert_eq!(s.snapshot(), before);
+    }
+
+    #[test]
+    fn prepare_through_the_hand_over_replaces_what_a_job_left() {
+        let Some(s) = booby_trapped() else { return };
+        let env = "A=1\r\nPATH=/x/bin:/y\n";
+        let (rc, o) = s.run(
+            "slot.sh",
+            0,
+            false,
+            env,
+            &["prepare", "gh-runner", &s.path("slot/1"), "-", "-"],
+        );
+        assert_eq!(rc, 0, "{o}");
+        assert!(o.contains("prepared"), "{o}");
+        assert_eq!(
+            s.read("victim"),
+            "root's file\n",
+            "written through a job's link"
+        );
+        assert_eq!(s.read("slot/1/.env"), "A=1\nPATH=/x/bin:/y\n");
+        assert_eq!(s.read("slot/1/.path"), "/x/bin:/y\n");
+        assert!(!s.exists("slot/1/.runner") && !s.exists("slot/1/_work/left-over"));
+        assert!(s.exists("slot/1/_work") && s.exists("slot/1/_tmp"));
+        assert!(!s.take_log().contains("chown"));
+    }
+
+    #[test]
+    fn config_through_the_hand_over_registers_with_the_token() {
+        let Some(s) = Sandbox::new() else { return };
+        s.write(
+            "slot/1/config.sh",
+            "#!/bin/sh\n[ \"$ACTIONS_RUNNER_INPUT_TOKEN\" = tok ] && echo '{\"agentId\": 7}' > .runner\n",
+        );
+        let d = s.path("slot/1");
+        let args = [
+            "config",
+            "gh-runner",
+            &d,
+            "https://example.invalid/r",
+            "n",
+            "l",
+            "0",
+        ];
+        let (rc, o) = s.run("slot.sh", 0, false, "tok\n", &args);
+        assert_eq!(rc, 0, "{o}");
+        assert!(o.contains("agentId=7"), "{o}");
+    }
+
+    #[test]
+    fn health_takes_the_slot_environment_from_the_supervisor_not_from_the_slot() {
+        let Some(s) = Sandbox::new() else { return };
+        let mark = s.path("sourced");
+        s.write(
+            "slot/1/.env",
+            &format!("touch '{mark}'\nRUSTC_WRAPPER=/from/a/job\n"),
+        );
+        let env = format!(
+            "RUSTC_WRAPPER=/from/the/supervisor\nSCCACHE_DIR={}\nSCCACHE_SERVER_PORT=1\n",
+            s.path("sccache")
+        );
+        let args = ["health", "gh-runner", &s.path("slot/1"), "1", "0", "1", "0"];
+        let (_, o) = s.run("slot.sh", 1000, false, &env, &args);
+        assert!(!s.exists("sourced"), "the slot's .env was run: {o}");
+        assert!(
+            o.contains("RUSTC_WRAPPER=/from/the/supervisor not executable"),
+            "{o}"
+        );
+        assert!(
+            o.contains("ok\tbash\t") && o.contains("ok\tworkdir\t"),
+            "{o}"
+        );
+    }
+
+    #[test]
+    fn the_primer_self_heal_does_not_run_a_slot_users_program_as_root() {
+        // A job can replace the primer; running it "to see whether it works" runs the job's program.
+        let Some(s) = Sandbox::new() else { return };
+        s.write(
+            "home/.cargo/bin/rustup",
+            &format!("#!/bin/sh\ntouch '{}'\n", s.path("ran")),
+        );
+        s.write(
+            "heal.sh",
+            &wsl_heal_script("gh-runner").replace("/home/gh-runner", &s.path("home")),
+        );
+        let (rc, o) = s.run("heal.sh", 0, true, "", &[]);
+        assert_ne!(rc, 0, "{o}");
+        assert!(!s.exists("ran"), "root ran the slot user's primer");
+        let (rc, o) = s.run("heal.sh", 1000, true, "", &[]);
+        assert_eq!(rc, 0, "{o}");
+        assert!(s.exists("ran"));
+    }
+
+    #[test]
+    fn provision_sh_leaves_the_slot_users_files_to_the_slot_user() {
+        // Everything outside `sudo -u "$U" -H bash -c '...'` runs as root.
+        const AS_USER: &str = "sudo -u \"$U\" -H bash -c '";
+        let (mut root, mut rest) = (String::new(), PROVISION_SH);
+        while let Some((before, after)) = rest.split_once(AS_USER) {
+            root.push_str(before);
+            rest = after.split_once('\'').expect("unterminated quote").1;
+        }
+        root.push_str(rest);
+        let code: Vec<&str> = root
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect();
+        // The user's home, and fixed names in the world-writable /tmp.
+        for bad in ["$H", "~", "/home/", "chown", "/tmp/"] {
+            assert!(
+                !code.iter().any(|l| l.contains(bad)),
+                "provision.sh uses {bad} as root: {:?}",
+                code.iter().filter(|l| l.contains(bad)).collect::<Vec<_>>()
+            );
+        }
     }
 }
 

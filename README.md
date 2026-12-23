@@ -46,6 +46,46 @@ confined CI distro on a new host.
 Current hosts (2026-12-09): `shivati` (this PC, 16 threads) and `vega-box` (8 threads / 16 GB budget: `td-linux`,
 `tdx-linux`, `tdx-win`, staged and health-checked; they register as soon as `gh` is logged in on that machine).
 
+## Rust toolchains in slots
+
+Slots on one platform share the installed toolchains, but each has its own rustup home. Actions such as
+`dtolnay/rust-toolchain` run `rustup default <toolchain>`, which writes into `RUSTUP_HOME`: with one shared home, a job
+changes the toolchain of every job running beside it.
+
+| | Shared home (`provision` fills it) | A slot's own home (its jobs' `RUSTUP_HOME`) |
+| --- | --- | --- |
+| Windows | `<base>\rust\rustup` | `<base>\rust\rustup-slots\<runner name>` |
+| WSL | `/home/<user>/.rustup` | `<base>/rustup-slots/<runner name>` |
+
+`<base>` is the parent of the pool's `root`. A slot's home links `toolchains` and `update-hashes` to the shared one
+(junctions on Windows, symlinks in WSL), so nothing is downloaded or stored twice. Before every job its `settings.toml`
+is reset to the shared one with default `stable` and no directory overrides. A pool that sets `RUSTUP_HOME` in its `env`
+keeps that value and gets none of this.
+
+Still shared: the toolchains themselves and `CARGO_HOME`. AutoRunners does not serialise two jobs that install or update
+the same toolchain at the same moment.
+
+## What runs as root in a WSL distro
+
+All slots of a distro run their jobs as one user, so a job can write, replace or symlink anything in a slot directory or
+in that user's home. Root does no file work there:
+
+- `slot.sh prepare`, `health`, `config` and `sccache-stats` hand over to the slot user before they touch a file, and
+  `run` drops to it inside the scope.
+- `health` gets the slot environment from the supervisor, never from the slot's `.env`.
+- `provision.sh` does everything under the user's home in `sudo -u` blocks. The rustup primer self-heal runs as the
+  slot user.
+
+This protects root. It does not separate jobs from each other: they share the user, its toolchains and `~/.cargo`, the
+runner packages and each other's slot directories, so a job can affect later jobs, including other repositories'.
+
+Upgrading: earlier versions could leave a pool folder (`<base>/<pool>`) owned by root. Its existing slots keep working,
+but a new slot cannot be made in it. Hand it over once, with the pools paused:
+
+```powershell
+wsl -d td-ci -u root --exec chown -h gh-runner:gh-runner /home/gh-runner/ar/<pool>
+```
+
 ## Components
 
 | Crate | Binary | What it is |
